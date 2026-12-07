@@ -77,6 +77,47 @@ class GitPanel(unittest.TestCase):
         with self.assertRaises(git_panel.GitError):
             git_panel.discard(self.root, ".")
 
+    def test_push_pull_and_pull_request_link(self):
+        env = {"GIT_CONFIG_GLOBAL": str(self.base / "nessuna"), "GIT_CONFIG_NOSYSTEM": "1"}
+        remote = self.base / "remoto.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        with patch.dict("os.environ", env):
+            git_panel.init(self.root)
+            (self.root / "a.txt").write_text("uno\n", encoding="utf-8")
+            git_panel.commit(self.root, "base")
+            with self.assertRaises(git_panel.GitError):
+                git_panel.push(self.root)  # nessun remoto
+            self.git("remote", "add", "origin", str(remote))
+            state = git_panel.push(self.root)
+            self.assertEqual(state["upstream"], "origin/main")
+            self.assertEqual((state["ahead"], state["behind"]), (0, 0))
+
+            other = self.base / "altro"
+            subprocess.run(["git", "clone", "-q", str(remote), str(other)], check=True)
+            (other / "a.txt").write_text("due\n", encoding="utf-8")
+            git_panel.commit(other, "dal clone")
+            git_panel.push(other)
+            self.assertEqual(git_panel.fetch(self.root)["behind"], 1)
+            git_panel.pull(self.root)
+            self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "due\n")
+
+            self.git("checkout", "-q", "-b", "funzione")
+            with self.assertRaises(git_panel.GitError):
+                git_panel.pull_request_url(self.root)  # ramo non ancora inviato
+            git_panel.push(self.root)
+            with self.assertRaises(git_panel.GitError):
+                git_panel.pull_request_url(self.root)  # remoto locale, non GitHub
+            self.git("remote", "set-url", "origin", "https://token@github.com/utente/progetto.git")
+            self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+            pr = git_panel.pull_request_url(self.root)
+            self.assertEqual(pr["url"], "https://github.com/utente/progetto/compare/main...funzione?expand=1")
+            self.assertEqual(git_panel.remotes(self.root)[0]["url"], "https://github.com/utente/progetto.git")
+
+    def test_remote_web_urls(self):
+        self.assertEqual(git_panel._remote_web("git@github.com:a/b.git"), ("github", "https://github.com/a/b"))
+        self.assertEqual(git_panel._remote_web("https://gitlab.com/g/s/p"), ("gitlab", "https://gitlab.com/g/s/p"))
+        self.assertIsNone(git_panel._remote_web("C:/repo.git"))
+
     def test_subfolder_of_repository_shows_only_its_files(self):
         self.git("init", "-b", "main", cwd=self.base)
         (self.base / "esterno.txt").write_text("x", encoding="utf-8")

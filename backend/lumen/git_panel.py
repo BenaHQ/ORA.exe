@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
+import urllib.parse
 import subprocess
 from pathlib import Path
 
@@ -31,13 +33,13 @@ def _env(root: Path) -> dict:
     return env
 
 
-def _git(root: Path, *args: str, check: bool = True, config: tuple[str, ...] = ()) -> str:
+def _git(root: Path, *args: str, check: bool = True, config: tuple[str, ...] = (), timeout: int = TIMEOUT) -> str:
     binary = shutil.which("git")
     if not binary:
         raise GitError("Git non è installato. Installalo da git-scm.com oppure con: winget install Git.Git")
     command = [binary, *(item for pair in config for item in ("-c", pair)), "-C", str(root), *args]
     try:
-        done = subprocess.run(command, capture_output=True, timeout=TIMEOUT, env=_env(root),
+        done = subprocess.run(command, capture_output=True, timeout=timeout, env=_env(root),
                               creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as e:
         raise GitError("Git non ha risposto in tempo.") from e
@@ -99,6 +101,7 @@ def status(root: Path) -> dict:
         "available": True, "repo": True, "root": str(root), "toplevel": str(top), "prefix": prefix,
         "branch": branch, "upstream": upstream or None, "ahead": ahead, "behind": behind,
         "files": files[:MAX_FILES], "truncated": len(files) > MAX_FILES, "commits": commits,
+        "remotes": remotes(root),
     }
 
 
@@ -195,6 +198,106 @@ def discard(root: Path, path: str) -> dict:
         if target.is_file():
             _recycle(target)
     return status(root)
+
+
+# ---------------------------------------------------------------- remoti
+NETWORK_TIMEOUT = 120
+
+
+def _remote_web(url: str) -> tuple[str, str] | None:
+    """(tipo, URL web del repository) per remoti GitHub o GitLab, altrimenti None."""
+    url = url.strip()
+    m = re.match(r"^(?:git@|ssh://git@)([^:/]+)[:/](.+?)(?:\.git)?/?$", url) or \
+        re.match(r"^https?://(?:[^@/]+@)?([^/]+)/(.+?)(?:\.git)?/?$", url)
+    if not m:
+        return None
+    host, path = m.group(1).lower(), m.group(2)
+    kind = "github" if "github" in host else "gitlab" if "gitlab" in host else None
+    return (kind, f"https://{host}/{path}") if kind else None
+
+
+def remotes(root: Path) -> list[dict]:
+    out = []
+    for name in _git(root, "remote", check=False).split():
+        url = _git(root, "remote", "get-url", name, check=False).strip()
+        web = _remote_web(url)
+        out.append({"name": name, "url": re.sub(r"//[^@/]+@", "//", url), "web": web[1] if web else None,
+                    "kind": web[0] if web else None})
+    return out
+
+
+def _upstream(root: Path) -> str:
+    return _git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False).strip()
+
+
+def _branch(root: Path) -> str:
+    branch = _git(root, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip()
+    if not branch:
+        raise GitError("Sei su un commit staccato: passa a un ramo prima di sincronizzare.")
+    return branch
+
+
+def push(root: Path, remote: str = "") -> dict:
+    """Invia i commit del ramo attivo. Senza upstream lo crea sul remoto indicato (o origin)."""
+    if not _repo(root):
+        raise GitError("La cartella non è un repository Git.")
+    branch = _branch(root)
+    names = [r["name"] for r in remotes(root)]
+    if not names:
+        raise GitError("Il repository non ha remoti. Aggiungine uno con: git remote add origin <url>")
+    if _upstream(root) and not remote:
+        _git(root, "push", "--porcelain", timeout=NETWORK_TIMEOUT)
+    else:
+        target = remote or ("origin" if "origin" in names else names[0])
+        if target not in names:
+            raise GitError(f"Remoto {target} non trovato.")
+        _git(root, "push", "--porcelain", "-u", target, branch, timeout=NETWORK_TIMEOUT)
+    return status(root)
+
+
+def pull(root: Path) -> dict:
+    """Scarica e applica solo in avanti (--ff-only): niente merge impliciti né conflitti."""
+    if not _repo(root):
+        raise GitError("La cartella non è un repository Git.")
+    _branch(root)
+    if not _upstream(root):
+        raise GitError("Il ramo non segue un ramo remoto: fai prima un push.")
+    _git(root, "pull", "--ff-only", "--no-rebase", timeout=NETWORK_TIMEOUT)
+    return status(root)
+
+
+def fetch(root: Path) -> dict:
+    if not _repo(root):
+        raise GitError("La cartella non è un repository Git.")
+    if remotes(root):
+        _git(root, "fetch", "--prune", timeout=NETWORK_TIMEOUT)
+    return status(root)
+
+
+def pull_request_url(root: Path) -> dict:
+    """Pagina web per aprire una pull request (GitHub) o merge request (GitLab) del ramo attivo."""
+    if not _repo(root):
+        raise GitError("La cartella non è un repository Git.")
+    branch = _branch(root)
+    upstream = _upstream(root)
+    if not upstream:
+        raise GitError("Fai prima un push del ramo.")
+    remote_name = upstream.split("/", 1)[0]
+    remote = next((r for r in remotes(root) if r["name"] == remote_name), None)
+    if not remote or not remote["web"]:
+        raise GitError("Le pull request sono disponibili per i remoti GitHub e GitLab.")
+    head = _git(root, "symbolic-ref", "--short", "-q", f"refs/remotes/{remote_name}/HEAD", check=False).strip()
+    base = head.split("/", 1)[1] if "/" in head else "main"
+    if base == branch:
+        raise GitError(f"Sei sul ramo principale ({base}): crea un ramo o un worktree per la pull request.")
+    remote_branch = upstream.split("/", 1)[1]
+    q = urllib.parse.quote
+    if remote["kind"] == "github":
+        url = f"{remote['web']}/compare/{q(base, safe='')}...{q(remote_branch, safe='')}?expand=1"
+    else:
+        url = (f"{remote['web']}/-/merge_requests/new?merge_request%5Bsource_branch%5D={q(remote_branch, safe='')}"
+               f"&merge_request%5Btarget_branch%5D={q(base, safe='')}")
+    return {"url": url, "base": base, "branch": remote_branch, "kind": remote["kind"]}
 
 
 def init(root: Path) -> dict:

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ArrowLeft, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleDot, FilePlus2, FileMinus2, FilePen, FileText, Folder,
-  ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe, SearchCheck, ListChecks, MemoryStick, RefreshCw, Undo2, X,
+  ArrowDown, ArrowUp, CloudDownload, GitPullRequest, ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe, SearchCheck, ListChecks, MemoryStick, RefreshCw, Undo2, X,
 } from 'lucide-react'
 import { api, fmtBytes, timeAgo } from './api'
 import Markdown from './Markdown'
@@ -292,6 +292,26 @@ function GitView({ chatId, tick, running, onReview }) {
         {(state.ahead > 0 || state.behind > 0) && <span className="tiny muted" title={`Rispetto a ${state.upstream}`}>↑{state.ahead} ↓{state.behind}</span>}
         <button className="icon-btn sm" title="Aggiorna" aria-label="Aggiorna stato Git" onClick={load}><RefreshCw size={13} /></button>
       </div>
+      {state.remotes?.length > 0 && <div className="act-toolbar git-sync">
+        <span className="tiny muted grow ellipsis" title={state.remotes.map((r) => `${r.name}: ${r.url}`).join('\n')}>
+          {state.upstream ? `Segue ${state.upstream}` : `Ramo non ancora su ${state.remotes[0].name}`}</span>
+        <button className="btn sm ghost" disabled={busy || running} title="Controlla se sul remoto ci sono commit nuovi"
+          onClick={() => act(() => api.post(`/api/chats/${chatId}/git/fetch`))}><CloudDownload size={13} /> Controlla</button>
+        {state.upstream && state.behind > 0 && <button className="btn sm" disabled={busy || running} title="Scarica i commit del remoto (solo avanzamento rapido)"
+          onClick={() => act(() => api.post(`/api/chats/${chatId}/git/pull`), () => toast('Ramo aggiornato'))}><ArrowDown size={13} /> Pull {state.behind}</button>}
+        {(!state.upstream || state.ahead > 0) && <button className="btn sm" disabled={busy || running || !state.commits?.length}
+          onClick={() => {
+            const target = state.upstream || `${state.remotes.find((r) => r.name === 'origin')?.name || state.remotes[0].name}/${state.branch}`
+            if (!confirm(state.upstream ? `Inviare ${state.ahead} commit di ${state.branch} a ${target}?` : `Pubblicare il ramo ${state.branch} su ${target}?`)) return
+            act(() => api.post(`/api/chats/${chatId}/git/push`), () => toast('Commit inviati'))
+          }}><ArrowUp size={13} /> {state.upstream ? `Push ${state.ahead}` : 'Pubblica ramo'}</button>}
+        {state.upstream && state.remotes.some((r) => r.kind) && <button className="btn sm ghost" disabled={busy}
+          title="Apri la pagina per creare una pull request di questo ramo"
+          onClick={async () => {
+            try { const pr = await api.get(`/api/chats/${chatId}/git/pull-request`); window.open(pr.url, '_blank', 'noopener,noreferrer') }
+            catch (e) { toast(e.message, 'error') }
+          }}><GitPullRequest size={13} /> Pull request</button>}
+      </div>}
       {files.length === 0 ? <div className="tiny muted git-clean"><Check size={13} /> Nessuna modifica da registrare.</div> : <>
         {files.map((f) => {
           const K = GIT_KIND[f.status] || GIT_KIND.modified

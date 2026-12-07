@@ -842,3 +842,4 @@ button.att-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .inline-link { display: inline; height: auto; padding: 0 2px; color: var(--primary); }
 .worktree-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .worktree-bar.on { background: color-mix(in srgb, var(--primary) 8%, transparent); }
+.git-sync { flex-wrap: wrap; gap: 6px; border-top: 0; }

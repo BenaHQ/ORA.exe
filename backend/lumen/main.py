@@ -1082,6 +1082,33 @@ async def chat_git_discard(cid: str, body: dict = Body(...)):
     return await _git_call(git_panel.discard, _chat_root(cid), path)
 
 
+@app.post("/api/chats/{cid}/git/push")
+async def chat_git_push(cid: str, body: dict = Body(default={})):
+    if chatmod.busy(cid):
+        raise HTTPException(409, "Attendi la fine del turno in corso.")
+    remote = body.get("remote") or ""
+    if not isinstance(remote, str):
+        raise HTTPException(400, "Remoto non valido.")
+    return await _git_call(git_panel.push, _chat_root(cid), remote)
+
+
+@app.post("/api/chats/{cid}/git/pull")
+async def chat_git_pull(cid: str):
+    if chatmod.busy(cid):
+        raise HTTPException(409, "Attendi la fine del turno in corso.")
+    return await _git_call(git_panel.pull, _chat_root(cid))
+
+
+@app.post("/api/chats/{cid}/git/fetch")
+async def chat_git_fetch(cid: str):
+    return await _git_call(git_panel.fetch, _chat_root(cid))
+
+
+@app.get("/api/chats/{cid}/git/pull-request")
+async def chat_git_pull_request(cid: str):
+    return await _git_call(git_panel.pull_request_url, _chat_root(cid))
+
+
 def _chat_and_project(cid: str) -> tuple[dict, dict | None]:
     c = db.row("SELECT * FROM chats WHERE id=?", (cid,))
     if not c:
