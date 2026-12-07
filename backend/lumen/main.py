@@ -1046,6 +1046,11 @@ async def chat_git_diff(cid: str, path: str):
     return await _git_call(git_panel.diff, _chat_root(cid), path)
 
 
+@app.get("/api/chats/{cid}/git/review")
+async def chat_git_review(cid: str):
+    return await _git_call(git_panel.review_diff, _chat_root(cid))
+
+
 @app.post("/api/chats/{cid}/git/init")
 async def chat_git_init(cid: str):
     if chatmod.busy(cid):

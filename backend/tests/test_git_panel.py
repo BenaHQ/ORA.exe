@@ -44,6 +44,10 @@ class GitPanel(unittest.TestCase):
         self.assertIn("-seconda riga", changed["diff"])
         self.assertIn("+riga cambiata", changed["diff"])
         self.assertNotIn("diff --git", changed["diff"])
+        review = git_panel.review_diff(self.root)
+        self.assertEqual(review["files"], 1)
+        self.assertIn("--- note.md (modified)", review["diff"])
+        self.assertIn("+riga cambiata", review["diff"])
         with self.assertRaises(git_panel.GitError):
             git_panel.commit(self.root, "   ")
         with self.assertRaises(git_panel.GitError):

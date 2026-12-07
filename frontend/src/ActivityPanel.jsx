@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ArrowLeft, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleDot, FilePlus2, FileMinus2, FilePen, FileText, Folder,
-  ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe, ListChecks, MemoryStick, RefreshCw, Undo2, X,
+  ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe, SearchCheck, ListChecks, MemoryStick, RefreshCw, Undo2, X,
 } from 'lucide-react'
 import { api, fmtBytes, timeAgo } from './api'
 import Markdown from './Markdown'
@@ -161,6 +161,7 @@ function FilesView({ chatId, tick, changedPaths }) {
 }
 
 /* ------------------------------------------------------------------ git */
+const FENCE = '`'.repeat(3)
 const GIT_KIND = {
   untracked: { label: 'Nuovo', cls: 'green', letter: 'U' },
   added: { label: 'Aggiunto', cls: 'green', letter: 'A' },
@@ -171,7 +172,7 @@ const GIT_KIND = {
   conflict: { label: 'Conflitto', cls: 'red', letter: '!' },
 }
 
-function GitView({ chatId, tick, running }) {
+function GitView({ chatId, tick, running, onReview }) {
   const { toast } = useApp()
   const [state, setState] = useState(null)
   const [open, setOpen] = useState(null)
@@ -194,6 +195,14 @@ function GitView({ chatId, tick, running }) {
   const act = async (fn, done) => {
     setBusy(true)
     try { setState(await fn()); done?.() } catch (e) { toast(e.message, 'error') } finally { setBusy(false) }
+  }
+  const review = async () => {
+    setBusy(true)
+    try {
+      const r = await api.get(`/api/chats/${chatId}/git/review`)
+      const omitted = r.omitted.length ? `\n\nFile esclusi per lunghezza: ${r.omitted.join(', ')}.` : ''
+      await onReview(`Fai una code review delle modifiche non ancora registrate nella cartella di lavoro (ramo ${r.branch}, ${r.files} file). Segnala bug, rischi e miglioramenti in ordine di gravità, citando file e righe. Non modificare i file.${omitted}\n\n${FENCE}diff\n${r.diff}\n${FENCE}`)
+    } catch (e) { toast(e.message, 'error') } finally { setBusy(false) }
   }
   const commit = () => act(() => api.post(`/api/chats/${chatId}/git/commit`, { message }), () => { setMessage(''); setOpen(null); toast('Commit registrato') })
   if (!chatId) return <div className="act-empty"><GitBranch size={26} /><div>La cartella di lavoro viene creata con il primo messaggio.</div></div>
@@ -248,6 +257,8 @@ function GitView({ chatId, tick, running }) {
             title={running ? 'Attendi la fine del turno' : 'Registra tutte le modifiche della cartella'}
             onClick={commit}>
             <GitCommitHorizontal size={14} /> Commit di {files.length} file</button>
+          {onReview && <button className="btn sm ghost" disabled={busy || running} onClick={review}
+            title="Invia le modifiche non registrate al modello della chat e chiedi una revisione"><SearchCheck size={14} /> Chiedi una revisione</button>}
         </div>
       </>}
       {state.commits?.length > 0 && <>
@@ -443,7 +454,7 @@ export function DocumentSourceDialog({ source, chatId, onClose, onOpenFile }) {
   </Modal>
 }
 
-export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab, onClose, sources, filtered, onShowAll, onDocument }) {
+export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab, onClose, sources, filtered, onShowAll, onDocument, onReview }) {
   const [changes, setChanges] = useState(null)
   const [restoreTick, setRestoreTick] = useState(0)
   const revision = tick + restoreTick
@@ -475,7 +486,7 @@ export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab
         {tab === 'files' && <FilesView chatId={chatId} tick={revision} changedPaths={changedPaths} />}
         {tab === 'changes' && <ChangesView chatId={chatId} changes={chatId ? changes : []} running={running}
           onRestored={() => setRestoreTick((n) => n + 1)} />}
-        {tab === 'git' && <GitView chatId={chatId} tick={revision} running={running} />}
+        {tab === 'git' && <GitView chatId={chatId} tick={revision} running={running} onReview={onReview} />}
         {tab === 'sources' && <SourcesView chatId={chatId} sources={sources} filtered={filtered} onShowAll={onShowAll} onDocument={onDocument} />}
       </div>
     </div>

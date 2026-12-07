@@ -132,6 +132,30 @@ def diff(root: Path, path: str) -> dict:
     return {"path": path, "diff": body[:MAX_DIFF], "binary": binary, "truncated": len(body) > MAX_DIFF}
 
 
+MAX_REVIEW = 60_000
+
+
+def review_diff(root: Path) -> dict:
+    """Tutte le modifiche non registrate della cartella in un unico diff, per chiedere una revisione al modello."""
+    state = status(root)
+    if not state.get("repo"):
+        raise GitError("La cartella non è un repository Git.")
+    parts, omitted = [], []
+    size = 0
+    for item in state["files"]:
+        piece = diff(root, item["path"])
+        text = "(file binario)" if piece["binary"] else piece["diff"] or "(nessuna differenza testuale)"
+        block = f"--- {item['path']} ({item['status']})\n{text}\n"
+        if size + len(block) > MAX_REVIEW:
+            omitted.append(item["path"])
+            continue
+        parts.append(block)
+        size += len(block)
+    if not parts and not omitted:
+        raise GitError("Non ci sono modifiche da rivedere.")
+    return {"diff": "\n".join(parts), "files": len(state["files"]), "omitted": omitted, "branch": state["branch"]}
+
+
 def init(root: Path) -> dict:
     root.mkdir(parents=True, exist_ok=True)
     if _repo(root):

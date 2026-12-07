@@ -78,7 +78,7 @@ Lumen deve essere in esecuzione, anche solo nella tray. Se era chiuso all'orario
 
 ### Git nella cartella di lavoro
 
-Nel pannello **Avanzamento, file e modifiche → Git** vedi il ramo, i file modificati o nuovi con il loro diff e gli ultimi commit della cartella di lavoro. Puoi inizializzare un repository e registrare tutte le modifiche con un messaggio (Ctrl+Invio). Se Git non ha un'identità configurata, i commit risultano di "Lumen Studio". Per le chat senza progetto il repository resta nella cartella della chat.
+Nel pannello **Avanzamento, file e modifiche → Git** vedi il ramo, i file modificati o nuovi con il loro diff e gli ultimi commit della cartella di lavoro. Puoi inizializzare un repository e registrare tutte le modifiche con un messaggio (Ctrl+Invio). Se Git non ha un'identità configurata, i commit risultano di "Lumen Studio". Per le chat senza progetto il repository resta nella cartella della chat. **Chiedi una revisione** invia al modello della chat il diff delle modifiche non registrate, con la richiesta di una code review che non tocchi i file.
 
 ### Terminale e app esterne
 
