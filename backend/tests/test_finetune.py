@@ -111,3 +111,43 @@ class Finetune(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DatasetEditor(unittest.TestCase):
+    def setUp(self):
+        self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(finetune, "DATASETS_DIR", self.data))
+        finetune.JOBS.clear()
+        self.addCleanup(finetune.JOBS.clear)
+
+    def test_create_edit_read_jsonl(self):
+        made = finetune.create_dataset("mio dataset")
+        self.assertEqual(made["name"], "mio-dataset.jsonl")
+        with self.assertRaises(finetune.FinetuneError):
+            finetune.create_dataset("mio-dataset.jsonl")
+        rows = [{"messages": [{"role": "user", "content": f"d{i}"}, {"role": "assistant", "content": f"r{i}"}]} for i in range(3)]
+        self.assertEqual(finetune.edit_rows(made["name"], {"append": rows})["total"], 3)
+        finetune.edit_rows(made["name"], {"set": {"1": {"instruction": "x", "input": "", "output": "y"}}, "delete": [0]})
+        page = finetune.read_rows(made["name"], 0, 10)
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["rows"][0]["data"]["instruction"], "x")
+        self.assertEqual(page["rows"][1]["index"], 1)
+        self.assertEqual(len((self.data / made["name"]).read_text("utf-8").splitlines()), 2)
+        with self.assertRaises(finetune.FinetuneError):
+            finetune.edit_rows(made["name"], {"set": {"9": {}}})
+
+    def test_json_list_and_errors(self):
+        (self.data / "a.json").write_text('[{"instruction": "a", "output": "b"}]', "utf-8")
+        page = finetune.read_rows("a.json")
+        self.assertEqual(page["format"], "alpaca")
+        finetune.edit_rows("a.json", {"append": [{"instruction": "c", "output": "d"}]})
+        self.assertEqual(finetune.read_rows("a.json")["total"], 2)
+        (self.data / "b.jsonl").write_text('{"text": 1}\nnon json\n', "utf-8")
+        with self.assertRaisesRegex(finetune.FinetuneError, "Riga 2"):
+            finetune.read_rows("b.jsonl")
+        (self.data / "c.csv").write_text("a,b\n", "utf-8")
+        with self.assertRaises(finetune.FinetuneError):
+            finetune.read_rows("c.csv")
+        with self.assertRaises(LookupError):
+            finetune.read_rows("manca.jsonl")
+        self.assertEqual(finetune.read_rows("../a.json")["name"], "a.json")  # resta nella cartella dei dataset

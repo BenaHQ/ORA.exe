@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { CircleAlert, CircleCheck, Dumbbell, FileUp, LoaderCircle, Package, Play, ScanSearch, Square, Stethoscope, Trash2 } from 'lucide-react'
+import { CircleAlert, CircleCheck, Dumbbell, FilePlus2, FileUp, Pencil, LoaderCircle, Package, Play, ScanSearch, Square, Stethoscope, Trash2 } from 'lucide-react'
 import { api, fmtBytes, timeAgo } from './api'
 import { useApp } from './store'
 import { Field, Loading, Modal, Seg } from './ui'
+import DatasetEditor from './DatasetEditor'
 
 const MODELS = ['unsloth/Qwen3-0.6B', 'unsloth/Qwen3-4B-Instruct-2507', 'unsloth/gemma-3-1b-it', 'unsloth/Llama-3.2-1B-Instruct', 'unsloth/Llama-3.2-3B-Instruct']
 const DEFAULTS = {
@@ -28,6 +29,7 @@ function TrainForm({ info, onStarted }) {
   const { toast, engine } = useApp()
   const [f, setF] = useState(DEFAULTS)
   const [busy, setBusy] = useState('')
+  const [editing, setEditing] = useState(null)
   const fileRef = useRef(null)
   const set = (patch) => setF((prev) => ({ ...prev, ...patch }))
   const upload = async (file) => {
@@ -76,7 +78,16 @@ function TrainForm({ info, onStarted }) {
           </select>
           <input ref={fileRef} type="file" hidden accept=".json,.jsonl,.csv,.parquet,.txt" onChange={(e) => { upload(e.target.files[0]); e.target.value = '' }} />
           <button className="btn" disabled={Boolean(busy)} onClick={() => fileRef.current?.click()}><FileUp size={14} /> Carica</button>
+          <button className="btn" disabled={!/\.jsonl?$/i.test(f.local_dataset)} title="Guarda e modifica gli esempi (JSONL o JSON)"
+            onClick={() => setEditing(f.local_dataset)}><Pencil size={14} /> Modifica</button>
+          <button className="btn ghost" title="Crea un dataset vuoto e scrivi gli esempi a mano" onClick={async () => {
+            const name = prompt('Nome del nuovo dataset')
+            if (!name?.trim()) return
+            try { const made = await api.post('/api/finetune/datasets/new', { name }); set({ local_dataset: made.name }); onStarted(); setEditing(made.name) }
+            catch (e) { toast(e.message, 'error') }
+          }}><FilePlus2 size={14} /> Nuovo</button>
         </div>}
+      {editing && <DatasetEditor name={editing} onClose={() => setEditing(null)} onChanged={() => onStarted()} />}
       <div className="grid cols-3" style={{ gap: 12 }}>
         <Field label="Formato">
           <select className="input" value={f.format_type} onChange={(e) => set({ format_type: e.target.value })}>

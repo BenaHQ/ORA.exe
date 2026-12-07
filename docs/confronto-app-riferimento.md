@@ -17,7 +17,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Browser integrato | ✅ | Pannello Browser |
 | Domande di chiarimento | ✅ | Schede di domanda in chat |
 | Plugin (pacchetti di skill, MCP e comandi installabili insieme) | ✅ | Plugin |
-| Anteprima di artifact HTML interattivi | 🟡 | Anteprima HTML nella scheda File |
+| Anteprima di artifact HTML interattivi | ✅ | Pannello Anteprima (si apre da solo quando il modello crea HTML, SVG o Markdown) |
 
 ## Codex app (lavoro sul codice)
 
@@ -34,7 +34,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Rami della conversazione | ✅ | Crea ramo da qui |
 | Worktree Git isolati per attività parallele | ✅ | Attività → Git → Crea worktree |
 | Push, pull e pull request | ✅ | Attività → Git (PR tramite la pagina di GitHub o GitLab) |
-| Commenti sul diff riga per riga | ❌ | — |
+| Commenti sul diff riga per riga | ✅ | Attività → Modifiche o Git, poi «Invia al modello» |
 
 ## Unsloth Studio (modelli locali)
 
@@ -46,11 +46,10 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Tuning dell'engine per modello e benchmark | ✅ | Engine e tuning |
 | Confronto tra modelli | ✅ | Modelli → Confronta |
 | Fine-tuning (LoRA/QLoRA) | ✅ | Fine-tuning (tramite la CLI di Unsloth Studio) |
-| Preparazione dataset | 🟡 | Caricamento file e dataset di Hugging Face, senza editor |
+| Preparazione dataset | ✅ | Fine-tuning → File sul PC → Nuovo o Modifica (editor degli esempi JSONL/JSON) |
 | Esportazione in GGUF dopo l'addestramento | ✅ | Fine-tuning → Esporta |
 
 ## Lacune rimaste
 
-1. **Editor dei dataset** (Unsloth Studio): oggi si carica un file pronto o si usa un dataset di Hugging Face.
-2. **Commenti sul diff riga per riga** (Codex).
-3. **Artifact HTML interattivi** a pannello (Cowork): c'è l'anteprima HTML dei file, non un pannello dedicato.
+1. **Ricette per generare dataset** con un modello (Unsloth Studio Data Recipes): oggi gli esempi si scrivono a mano o si importano.
+2. **Revisione automatica in cloud** e integrazione diretta con le API di GitHub (Codex): la pull request si apre dalla pagina web.

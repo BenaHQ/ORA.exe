@@ -339,6 +339,115 @@ def delete_dataset(name: str) -> None:
         target.unlink()
 
 
+# ---------------------------------------------------------------- editor del dataset
+EDIT_LIMIT = 25 * 1024 * 1024
+EDITABLE = (".jsonl", ".json")
+
+
+def _dataset_path(name: str) -> Path:
+    target = DATASETS_DIR / Path(name or "").name
+    if not target.is_file():
+        raise LookupError("Dataset non trovato.")
+    return target
+
+
+def guess_format(row) -> str:
+    if not isinstance(row, dict):
+        return "raw"
+    if isinstance(row.get("messages"), list):
+        return "chatml"
+    if isinstance(row.get("conversations"), list):
+        return "sharegpt"
+    if "instruction" in row and "output" in row:
+        return "alpaca"
+    if "text" in row:
+        return "text"
+    return "raw"
+
+
+def _load_rows(target: Path) -> list:
+    if target.suffix.lower() not in EDITABLE:
+        raise FinetuneError("Si possono modificare solo i dataset JSONL o JSON.")
+    if target.stat().st_size > EDIT_LIMIT:
+        raise FinetuneError("Il dataset è troppo grande per l’editor (oltre 25 MB).")
+    text = target.read_text("utf-8-sig")
+    if target.suffix.lower() == ".json":
+        try:
+            data = json.loads(text or "[]")
+        except ValueError as e:
+            raise FinetuneError(f"JSON non valido: {e}") from e
+        if not isinstance(data, list):
+            raise FinetuneError("Il file JSON deve contenere un elenco di esempi.")
+        return data
+    rows = []
+    for number, line in enumerate(text.splitlines(), 1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except ValueError as e:
+            raise FinetuneError(f"Riga {number} non valida: {e}") from e
+    return rows
+
+
+def _write_rows(target: Path, rows: list) -> None:
+    if target.suffix.lower() == ".json":
+        body = json.dumps(rows, ensure_ascii=False, indent=1)
+    else:
+        body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    tmp = target.with_name(target.name + ".part")
+    tmp.write_text(body, "utf-8")
+    tmp.replace(target)
+
+
+def read_rows(name: str, offset: int = 0, limit: int = 50) -> dict:
+    target = _dataset_path(name)
+    rows = _load_rows(target)
+    offset = max(0, int(offset))
+    limit = max(1, min(int(limit), 200))
+    formats: dict[str, int] = {}
+    for r in rows[:500]:
+        f = guess_format(r)
+        formats[f] = formats.get(f, 0) + 1
+    return {"name": target.name, "total": len(rows), "offset": offset,
+            "format": max(formats, key=formats.get) if formats else "chatml",
+            "rows": [{"index": offset + i, "data": r} for i, r in enumerate(rows[offset:offset + limit])]}
+
+
+def edit_rows(name: str, changes: dict) -> dict:
+    """Applica in un colpo solo: set {indice: riga}, delete [indici], append [righe]."""
+    target = _dataset_path(name)
+    job = running()
+    if job and job.record.get("params", {}).get("local_dataset") == target.name:
+        raise FinetuneError("Il dataset è in uso da un addestramento in corso.")
+    rows = _load_rows(target)
+    for key, value in (changes.get("set") or {}).items():
+        i = int(key)
+        if not 0 <= i < len(rows):
+            raise FinetuneError(f"Riga {i + 1} inesistente.")
+        rows[i] = value
+    drop = {int(i) for i in changes.get("delete") or []}
+    if drop:
+        rows = [r for i, r in enumerate(rows) if i not in drop]
+    rows.extend(changes.get("append") or [])
+    _write_rows(target, rows)
+    return {"name": target.name, "total": len(rows)}
+
+
+def create_dataset(name: str) -> dict:
+    clean = SLUG.sub("-", Path(name or "").name).strip("-.")
+    if not clean:
+        raise FinetuneError("Dai un nome al dataset.")
+    if Path(clean).suffix.lower() not in EDITABLE:
+        clean += ".jsonl"
+    DATASETS_DIR.mkdir(parents=True, exist_ok=True)
+    target = DATASETS_DIR / clean
+    if target.exists():
+        raise FinetuneError("Esiste già un dataset con questo nome.")
+    _write_rows(target, [])
+    return {"name": target.name, "size": 0}
+
+
 def doctor() -> dict:
     exe = binary()
     if not exe:

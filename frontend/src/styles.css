@@ -879,3 +879,15 @@ button.att-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .diff-comment-edit textarea { width: 100%; resize: vertical; font-size: 12.5px; }
 .diff-comments-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--primary-soft); color: var(--fg); }
 .diff > .diff-row { padding: 0; white-space: normal; }
+
+/* Editor del dataset di fine-tuning */
+.ds-rows { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; max-height: 62vh; overflow-y: auto; }
+.ds-row + .ds-row { border-top: 1px solid var(--border); }
+.ds-row-head { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 12px; border: 0; background: transparent; color: var(--fg); text-align: left; cursor: pointer; }
+.ds-row-head:hover { background: var(--input-hover); }
+.ds-row.open > .ds-row-head { background: var(--card-2); }
+.ds-row-head .mono { min-width: 28px; }
+.ds-editor { padding: 10px 12px 12px; background: var(--card-2); }
+.ds-msg { display: flex; flex-direction: column; gap: 4px; }
+.ds-editor textarea { width: 100%; resize: vertical; }
+.ds-msg select.input { width: auto; min-width: 130px; }

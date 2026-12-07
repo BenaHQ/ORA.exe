@@ -1708,6 +1708,21 @@ async def finetune_upload(file: UploadFile = File(...)):
         await file.close()
 
 
+@app.post("/api/finetune/datasets/new", status_code=201)
+async def finetune_new_dataset(body: dict = Body(...)):
+    return await _ft_call(finetune.create_dataset, str(body.get("name") or ""))
+
+
+@app.get("/api/finetune/datasets/{name}/rows")
+async def finetune_dataset_rows(name: str, offset: int = 0, limit: int = 50):
+    return await _ft_call(finetune.read_rows, name, offset, limit)
+
+
+@app.post("/api/finetune/datasets/{name}/rows")
+async def finetune_edit_rows(name: str, body: dict = Body(...)):
+    return await _ft_call(finetune.edit_rows, name, body)
+
+
 @app.delete("/api/finetune/datasets/{name}")
 async def finetune_delete_dataset(name: str):
     await _ft_call(finetune.delete_dataset, name)
