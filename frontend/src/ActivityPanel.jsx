@@ -180,6 +180,55 @@ export async function gitReviewPrompt(chatId, focus = '') {
   return `Fai una code review delle modifiche non ancora registrate nella cartella di lavoro (ramo ${r.branch}, ${r.files} file). Segnala bug, rischi e miglioramenti in ordine di gravità, citando file e righe. Non modificare i file.${extra}${omitted}\n\n${FENCE}diff\n${r.diff}\n${FENCE}`
 }
 
+function WorktreeBar({ chatId, running, onChanged }) {
+  const { toast } = useApp()
+  const [info, setInfo] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const load = useCallback(() => {
+    api.get(`/api/chats/${chatId}/worktree`).then(setInfo).catch(() => setInfo(null))
+  }, [chatId])
+  useEffect(() => { load() }, [load, onChanged.tick])
+  const call = async (fn, message) => {
+    setBusy(true)
+    try { const next = await fn(); setInfo(next); onChanged.reload(); if (message) toast(typeof message === 'function' ? message(next) : message) }
+    catch (e) { toast(e.message, 'error') } finally { setBusy(false) }
+  }
+  if (!info || (!info.available && !info.worktree)) return null
+  const tree = info.worktree
+  if (!tree) return (
+    <div className="worktree-bar">
+      <GitBranch size={14} className="muted" />
+      <span className="tiny muted grow">Lavora su un ramo separato: la cartella del progetto resta intatta finché non unisci.</span>
+      <button className="btn sm" disabled={busy || running} title="Crea un worktree dall’ultimo commit del progetto"
+        onClick={() => call(() => api.post(`/api/chats/${chatId}/worktree`), 'Worktree creato: la chat ora lavora sul suo ramo')}>
+        Crea worktree</button>
+    </div>
+  )
+  const remove = async () => {
+    let force = false
+    if (tree.dirty) {
+      if (!confirm('Il worktree contiene modifiche non registrate che andranno perse. Rimuoverlo comunque?')) return
+      force = true
+    } else if (!confirm(`Rimuovere il worktree? Il ramo ${tree.branch} e i suoi commit restano nel repository.`)) return
+    call(() => api.del(`/api/chats/${chatId}/worktree?force=${force}`), 'Worktree rimosso: la chat torna nella cartella del progetto')
+  }
+  return (
+    <div className="worktree-bar on">
+      <GitBranch size={14} style={{ color: 'var(--primary)' }} />
+      <div className="grow" style={{ minWidth: 0 }}>
+        <div className="small ellipsis mono" title={tree.path}>{tree.branch}</div>
+        <div className="tiny muted">{tree.missing ? 'Cartella del worktree non trovata'
+          : `Worktree da ${tree.base_branch || tree.base_commit.slice(0, 7)} · ${tree.ahead || 0} commit da unire${tree.dirty ? ' · modifiche non registrate' : ''}`}</div>
+      </div>
+      {!tree.missing && <button className="btn sm primary" disabled={busy || running || tree.dirty || !tree.ahead}
+        title={tree.dirty ? 'Fai prima un commit delle modifiche' : 'Unisci il ramo nella cartella del progetto'}
+        onClick={() => { if (confirm(`Unire ${tree.ahead} commit di ${tree.branch} nella cartella del progetto?`)) call(() => api.post(`/api/chats/${chatId}/worktree/merge`), (r) => `Uniti ${r.merged.commits} commit in ${r.merged.into}`) }}>
+        Unisci</button>}
+      <button className="btn sm ghost" disabled={busy || running} onClick={remove}>Rimuovi</button>
+    </div>
+  )
+}
+
 function GitView({ chatId, tick, running, onReview }) {
   const { toast } = useApp()
   const [state, setState] = useState(null)
@@ -236,6 +285,7 @@ function GitView({ chatId, tick, running, onReview }) {
   const files = state.files || []
   return (
     <div>
+      <WorktreeBar chatId={chatId} running={running} onChanged={{ tick: `${tick}:${state.commits?.[0]?.hash}:${files.length}`, reload: load }} />
       <div className="act-toolbar">
         <GitBranch size={14} className="muted" />
         <span className="small grow ellipsis" title={state.toplevel}>{state.branch}{state.prefix ? <span className="tiny muted mono"> · {state.prefix}</span> : null}</span>

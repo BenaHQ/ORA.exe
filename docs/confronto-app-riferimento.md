@@ -32,7 +32,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Comandi / | ✅ | Composer |
 | CLI Codex e Claude come motore | ✅ | Abbonamenti cloud |
 | Rami della conversazione | ✅ | Crea ramo da qui |
-| Worktree Git isolati per attività parallele | ❌ | — |
+| Worktree Git isolati per attività parallele | ✅ | Attività → Git → Crea worktree |
 | Push e pull request | ❌ | — |
 | Commenti sul diff riga per riga | ❌ | — |
 
@@ -52,5 +52,4 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 ## Lacune principali
 
 1. **Fine-tuning** (Unsloth Studio). Richiede l'ambiente Python di Unsloth con CUDA. È la lacuna più grande ma anche la più costosa: va deciso se integrare Unsloth Studio, già installato, invece di replicarlo.
-2. **Worktree per attività parallele** (Codex). Ogni chat potrebbe lavorare in un worktree del repository del progetto, con merge alla fine.
-3. **Push e pull request** (Codex). Richiede credenziali GitHub e va confermato dall'utente a ogni invio.
+2. **Push e pull request** (Codex). Richiede credenziali GitHub e va confermato dall'utente a ogni invio.

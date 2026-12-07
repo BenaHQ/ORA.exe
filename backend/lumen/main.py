@@ -26,7 +26,7 @@ from sse_starlette.sse import AppStatus, EventSourceResponse
 from . import chat as chatmod
 from . import chat_archive, chat_package
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal
+from . import git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal, worktrees
 from .browser import browser
 from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
 from . import engine_updates, strata
@@ -894,6 +894,10 @@ async def update_chat(cid: str, body: dict = Body(...)):
 async def delete_chat(cid: str):
     if chatmod.busy(cid):
         raise HTTPException(409, "Attendi la fine dell’operazione in corso prima di eliminare la chat.")
+    gone = db.row("SELECT * FROM chats WHERE id=?", (cid,))
+    if gone and gone["project_id"] and tools.chat_worktree(cid):
+        project = db.row("SELECT * FROM projects WHERE id=?", (gone["project_id"],))
+        await asyncio.to_thread(worktrees.cleanup_deleted_chat, cid, project)
     c = db.conn()
     with c:
         c.execute("DELETE FROM messages WHERE chat_id=?", (cid,))
@@ -1076,6 +1080,50 @@ async def chat_git_discard(cid: str, body: dict = Body(...)):
     if not isinstance(path, str) or not path.strip():
         raise HTTPException(400, "Indica il file.")
     return await _git_call(git_panel.discard, _chat_root(cid), path)
+
+
+def _chat_and_project(cid: str) -> tuple[dict, dict | None]:
+    c = db.row("SELECT * FROM chats WHERE id=?", (cid,))
+    if not c:
+        raise HTTPException(404, "Chat non trovata")
+    return c, db.row("SELECT * FROM projects WHERE id=?", (c["project_id"],)) if c["project_id"] else None
+
+
+async def _worktree_call(cid: str, fn, *args, **kwargs):
+    if fn is not worktrees.info and chatmod.busy(cid):
+        raise HTTPException(409, "Attendi la fine del turno in corso.")
+    try:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except git_panel.GitError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(400, f"Operazione sul worktree non riuscita: {e}") from e
+
+
+@app.get("/api/chats/{cid}/worktree")
+async def chat_worktree(cid: str):
+    _, project = _chat_and_project(cid)
+    return await _worktree_call(cid, worktrees.info, cid, project)
+
+
+@app.post("/api/chats/{cid}/worktree")
+async def chat_worktree_create(cid: str):
+    chat, project = _chat_and_project(cid)
+    return await _worktree_call(cid, worktrees.create, cid, project, chat.get("title") or "")
+
+
+@app.post("/api/chats/{cid}/worktree/merge")
+async def chat_worktree_merge(cid: str):
+    _, project = _chat_and_project(cid)
+    return await _worktree_call(cid, worktrees.merge, cid, project)
+
+
+@app.delete("/api/chats/{cid}/worktree")
+async def chat_worktree_remove(cid: str, force: bool = False, delete_branch: bool = False):
+    _, project = _chat_and_project(cid)
+    return await _worktree_call(cid, worktrees.remove, cid, project, force=force, delete_branch=delete_branch)
 
 
 @app.get("/api/chats/{cid}/workspace/file")

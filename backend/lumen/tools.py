@@ -54,7 +54,32 @@ I = {"type": "integer"}
 B = {"type": "boolean"}
 
 
+WORKTREES_DIR = DATA_DIR / "worktrees"
+
+
+def worktree_record(chat_id: str) -> Path | None:
+    return WORKTREES_DIR / f"{chat_id}.json" if chat_id and chat_id.replace("-", "").isalnum() else None
+
+
+def chat_worktree(chat_id: str) -> dict | None:
+    """Worktree Git dedicato alla chat (data/worktrees/<chat>.json), se esiste ancora su disco."""
+    record = worktree_record(chat_id)
+    if record is None or not record.is_file():
+        return None
+    try:
+        info = json.loads(record.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(info, dict) and isinstance(info.get("root"), str) and Path(info["root"]).is_dir():
+        return info
+    return None
+
+
 def workspace_root(chat_id: str, project: dict | None) -> Path:
+    if project:
+        tree = chat_worktree(chat_id)
+        if tree:
+            return Path(tree["root"])
     project = project or {}
     folder = project.get("folder")
     return Path(folder) if folder else DATA_DIR / "workspace" / (project.get("id") or chat_id)
