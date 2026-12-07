@@ -205,6 +205,13 @@ function GitView({ chatId, tick, running, onReview }) {
     } catch (e) { toast(e.message, 'error') } finally { setBusy(false) }
   }
   const commit = () => act(() => api.post(`/api/chats/${chatId}/git/commit`, { message }), () => { setMessage(''); setOpen(null); toast('Commit registrato') })
+  const discard = (f) => {
+    const isNew = f.status === 'untracked' || f.status === 'added'
+    if (!confirm(isNew
+      ? `Spostare “${f.path}” nel Cestino? Il file non è mai stato registrato con un commit.`
+      : `Annullare le modifiche a “${f.path}”? Il file torna alla versione dell’ultimo commit e le modifiche non registrate si perdono.`)) return
+    act(() => api.post(`/api/chats/${chatId}/git/discard`, { path: f.path }), () => { setOpen(null); toast(isNew ? 'File spostato nel Cestino' : 'Modifiche annullate') })
+  }
   if (!chatId) return <div className="act-empty"><GitBranch size={26} /><div>La cartella di lavoro viene creata con il primo messaggio.</div></div>
   if (!state) return <div className="tiny muted" style={{ padding: 14 }}>Caricamento…</div>
   if (state.error) return <div className="act-empty"><GitBranch size={26} /><div>{state.error}</div></div>
@@ -245,6 +252,11 @@ function GitView({ chatId, tick, running, onReview }) {
                 : diff.error ? <div className="tiny change-action" style={{ color: 'var(--danger)' }}>{diff.error}</div>
                   : diff.binary ? <div className="tiny muted change-action">File binario: confronto testuale non disponibile.</div>
                     : diff.diff ? <Diff text={diff.diff} /> : <div className="tiny muted change-action">Nessuna differenza testuale.</div>)}
+              {isOpen && <div className="change-action row">
+                <button className="btn sm ghost" disabled={busy || running} onClick={() => discard(f)}
+                  title={f.status === 'untracked' || f.status === 'added' ? 'Sposta il file nel Cestino' : 'Riporta il file all’ultimo commit'}>
+                  <Undo2 size={13} /> Annulla modifiche</button>
+              </div>}
             </div>
           )
         })}

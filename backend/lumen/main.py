@@ -1068,6 +1068,16 @@ async def chat_git_commit(cid: str, body: dict = Body(...)):
     return await _git_call(git_panel.commit, _chat_root(cid), str(body.get("message") or ""), paths or None)
 
 
+@app.post("/api/chats/{cid}/git/discard")
+async def chat_git_discard(cid: str, body: dict = Body(...)):
+    if chatmod.busy(cid):
+        raise HTTPException(409, "Attendi la fine del turno in corso prima di annullare le modifiche.")
+    path = body.get("path")
+    if not isinstance(path, str) or not path.strip():
+        raise HTTPException(400, "Indica il file.")
+    return await _git_call(git_panel.discard, _chat_root(cid), path)
+
+
 @app.get("/api/chats/{cid}/workspace/file")
 async def chat_workspace_file(cid: str, path: str, page: int | None = None, sha256: str | None = None):
     ctx = _chat_workspace(cid)

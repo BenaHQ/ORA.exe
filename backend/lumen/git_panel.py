@@ -156,6 +156,47 @@ def review_diff(root: Path) -> dict:
     return {"diff": "\n".join(parts), "files": len(state["files"]), "omitted": omitted, "branch": state["branch"]}
 
 
+def _recycle(target: Path) -> None:
+    """Sposta un file nel Cestino di Windows (recuperabile); altrove lo elimina."""
+    if os.name != "nt":
+        target.unlink()
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class SHFILEOPSTRUCTW(ctypes.Structure):
+        _fields_ = [("hwnd", wintypes.HWND), ("wFunc", wintypes.UINT), ("pFrom", wintypes.LPCWSTR),
+                    ("pTo", wintypes.LPCWSTR), ("fFlags", ctypes.c_ushort), ("fAnyOperationsAborted", wintypes.BOOL),
+                    ("hNameMappings", ctypes.c_void_p), ("lpszProgressTitle", wintypes.LPCWSTR)]
+
+    FO_DELETE, FOF_SILENT, FOF_NOCONFIRMATION, FOF_ALLOWUNDO, FOF_NOERRORUI = 3, 0x4, 0x10, 0x40, 0x400
+    op = SHFILEOPSTRUCTW(None, FO_DELETE, str(target) + "\0", None,
+                         FOF_SILENT | FOF_NOCONFIRMATION | FOF_ALLOWUNDO | FOF_NOERRORUI, False, None, None)
+    if ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) != 0 or op.fAnyOperationsAborted:
+        raise GitError("Non riesco a spostare il file nel Cestino.")
+
+
+def discard(root: Path, path: str) -> dict:
+    """Annulla le modifiche non registrate di un file: torna alla versione dell’ultimo commit.
+    Un file nuovo (mai registrato) va nel Cestino."""
+    if not _repo(root):
+        raise GitError("La cartella non è un repository Git.")
+    target = _inside(root, path)
+    if target == root.resolve():
+        raise GitError("Indica un file.")
+    rel = str(target.relative_to(root.resolve()))
+    has_head = bool(_git(root, "rev-parse", "-q", "--verify", "HEAD", check=False).strip())
+    in_head = has_head and bool(_git(root, "ls-tree", "--name-only", "HEAD", "--", rel, check=False).strip())
+    if in_head:
+        _git(root, "restore", "--source=HEAD", "--staged", "--worktree", "--", rel)
+    else:
+        if _git(root, "ls-files", "--", rel, check=False).strip():
+            _git(root, "rm", "-q", "--cached", "--", rel)  # aggiunto all’indice ma mai registrato
+        if target.is_file():
+            _recycle(target)
+    return status(root)
+
+
 def init(root: Path) -> dict:
     root.mkdir(parents=True, exist_ok=True)
     if _repo(root):

@@ -55,6 +55,28 @@ class GitPanel(unittest.TestCase):
         with self.assertRaises(git_panel.GitError):
             git_panel.init(self.root)
 
+    def test_discard_restores_tracked_and_recycles_new_files(self):
+        git_panel.init(self.root)
+        (self.root / "a.txt").write_text("uno\n", encoding="utf-8")
+        with patch.dict("os.environ", {"GIT_CONFIG_GLOBAL": str(self.base / "nessuna"), "GIT_CONFIG_NOSYSTEM": "1"}):
+            git_panel.commit(self.root, "base")
+        (self.root / "a.txt").write_text("due\n", encoding="utf-8")
+        (self.root / "nuovo.txt").write_text("x", encoding="utf-8")
+        (self.root / "indice.txt").write_text("y", encoding="utf-8")
+        self.git("add", "a.txt", "indice.txt")
+        recycled = []
+        with patch.object(git_panel, "_recycle", side_effect=lambda p: (recycled.append(p.name), p.unlink())):
+            git_panel.discard(self.root, "a.txt")
+            git_panel.discard(self.root, "nuovo.txt")
+            state = git_panel.discard(self.root, "indice.txt")
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "uno\n")
+        self.assertEqual(sorted(recycled), ["indice.txt", "nuovo.txt"])
+        self.assertEqual(state["files"], [])
+        with self.assertRaises(git_panel.GitError):
+            git_panel.discard(self.root, "../fuori.txt")
+        with self.assertRaises(git_panel.GitError):
+            git_panel.discard(self.root, ".")
+
     def test_subfolder_of_repository_shows_only_its_files(self):
         self.git("init", "-b", "main", cwd=self.base)
         (self.base / "esterno.txt").write_text("x", encoding="utf-8")
