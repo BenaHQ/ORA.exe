@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  BookOpen, CalendarClock, Check, ChevronDown, ChevronRight, CircleAlert, Copy, FileCode, GitBranch, Globe, LoaderCircle,
+  BookOpen, CalendarClock, Check, SquareTerminal, ChevronDown, ChevronRight, CircleAlert, Copy, FileCode, GitBranch, Globe, LoaderCircle,
   MemoryStick, Minimize2, Monitor, PanelRight, Pencil, Plug, RefreshCw, Shield, ShieldCheck, Sparkles, Wrench, X,
   Lightbulb, Code, Search, ArrowLeft, ArrowRight, FileText, History, Image as ImageIcon, Link2, ListChecks, Trash2,
 } from 'lucide-react'
@@ -9,6 +9,7 @@ import { api, submitChatTurn } from './api'
 import Composer from './Composer'
 import ActivityPanel, { DocumentSourceDialog, WorkspaceFileDialog } from './ActivityPanel'
 import OpenInMenu from './OpenInMenu'
+import TerminalPanel from './TerminalPanel'
 import { ScheduleEditor } from './SchedulesPage'
 import { GuardBadge, GuardOpinion } from './GuardPanel'
 import Markdown from './Markdown'
@@ -496,6 +497,14 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const [selectedFile, setSelectedFile] = useState(null)
   const [branchMessage, setBranchMessage] = useState(null)
   const [scheduleMessage, setScheduleMessage] = useState(null)
+  const [terminalOpen, setTerminalOpen] = useState(false)
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'j') { e.preventDefault(); if (chatId) setTerminalOpen((v) => !v) }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [chatId])
   const [draft, setDraft] = useState(null)
   const [submittedDraft, setSubmittedDraft] = useState(null)
   const [versionsOpen, setVersionsOpen] = useState(false)
@@ -685,13 +694,15 @@ export default function ChatPage({ chatId, projectId, jump }) {
 
   return (
     <div className="chat-wrap">
-      <div className="chat-col">
+      <div className={`chat-col ${terminalOpen && chat ? 'with-terminal' : ''}`}>
         <div className="topbar">
           <MobileSidebarToggle />
           <ModelPicker restricted={restricted} />
           <EnginePill />
           <div className="spacer" />
           {chat && <OpenInMenu chatId={chatId} compact />}
+          {chat && <button className={`icon-btn ${terminalOpen ? 'on' : ''}`} title="Terminale (Ctrl+J)" aria-label="Terminale" aria-pressed={terminalOpen}
+            onClick={() => setTerminalOpen((v) => !v)}><SquareTerminal size={17} /></button>}
           {chat && <button className="icon-btn" title="Versioni della chat" aria-label="Versioni della chat"
             onClick={() => setVersionsOpen(true)}><History size={17} /></button>}
           {sourceIndex.all.length > 0 && <button className={`icon-btn ${panel === 'activity' && activityTab === 'sources' ? 'on' : ''}`}
@@ -792,6 +803,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
             autoFocus={!jump} initial={editText} chatId={chatId} projectId={chat?.project_id || projectId} context={context} queued={queue.count} />
           <div className="composer-hint">Invio per inviare · Maiusc+Invio a capo · @ per citare un file · / per le skill · trascina qualsiasi file</div>
         </div>
+        {terminalOpen && chat && <TerminalPanel chatId={chatId} onClose={() => setTerminalOpen(false)} />}
       </div>
       {panel === 'settings' && <SettingsPanel onClose={() => setPanel(null)} context={context} chatId={chatId} onContext={() => setContextOpen(true)} />}
       {panel === 'activity' && <ActivityPanel chatId={chatId} plan={plan} running={streaming} tick={tick} tab={activityTab}

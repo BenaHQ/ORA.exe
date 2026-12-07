@@ -816,3 +816,19 @@ button.att-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .git-log-row { display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
 .git-log-row:hover { background: var(--hover); }
 .open-in-menu { right: 0; top: calc(100% + 6px); width: 230px; padding: 6px; }
+
+/* ------------------------------------------------------------------ terminale integrato */
+.terminal-panel { flex-shrink: 0; height: 260px; min-height: 140px; max-height: 70vh; display: flex; flex-direction: column; border-top: 1px solid var(--border); background: var(--bg, #121212); overflow: hidden; }
+.terminal-head { display: flex; align-items: center; gap: 8px; padding: 6px 10px 6px 14px; border-bottom: 1px solid var(--border); }
+.terminal-body { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 14px; font-size: 12.5px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--fg-2); cursor: text; }
+.terminal-body .t-cmd { color: var(--fg); font-weight: 600; margin-top: 6px; }
+.terminal-body .t-cmd:first-child { margin-top: 0; }
+.terminal-body .t-exit { color: var(--danger); }
+.terminal-body .t-info { color: var(--warning); }
+.terminal-input { display: flex; align-items: center; gap: 8px; padding: 6px 14px 10px; font-size: 12.5px; }
+.terminal-input input { flex: 1; min-width: 0; border: 0; outline: 0; background: transparent; color: var(--fg); font: inherit; }
+.t-prompt { color: var(--primary); white-space: nowrap; }
+.chat-col.with-terminal { --terminal-h: 260px; }
+.chat-col.with-terminal .composer-wrap { bottom: var(--terminal-h); }
+.chat-col.with-terminal .terminal-panel { height: var(--terminal-h); }
+@media (max-height: 640px) { .chat-col.with-terminal { --terminal-h: 180px; } }

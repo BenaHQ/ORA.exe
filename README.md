@@ -80,6 +80,14 @@ Lumen deve essere in esecuzione, anche solo nella tray. Se era chiuso all'orario
 
 Nel pannello **Avanzamento, file e modifiche → Git** vedi il ramo, i file modificati o nuovi con il loro diff e gli ultimi commit della cartella di lavoro. Puoi inizializzare un repository e registrare tutte le modifiche con un messaggio (Ctrl+Invio). Se Git non ha un'identità configurata, i commit risultano di "Lumen Studio". Per le chat senza progetto il repository resta nella cartella della chat.
 
+### Terminale e app esterne
+
+**Ctrl+J** (o l'icona del terminale nella barra della chat) apre un terminale PowerShell nella cartella di lavoro della chat. I comandi li esegui tu e il modello non li vede; la cartella corrente resta tra un comando e l'altro. Frecce su e giù richiamano i comandi precedenti, Ctrl+C interrompe quello in corso e Ctrl+L pulisce lo schermo.
+
+Dal pulsante **Apri in** puoi aprire la stessa cartella in Esplora file, Windows Terminal o negli editor installati (VS Code, Cursor, Windsurf).
+
+In **Impostazioni → Chat → Notifiche di sistema** puoi ricevere un avviso quando un turno in background termina o aspetta un'approvazione.
+
 ### Ricerca nelle conversazioni
 
 Con **Ctrl+K** cerca nei titoli e nel testo di messaggi, risposte, chiarimenti e risultati degli strumenti. I risultati testuali mostrano un estratto e aprono il messaggio, anche se il suo contesto è stato compattato. Dalla ricerca rapida puoi restringere i risultati alla chat aperta.

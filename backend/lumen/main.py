@@ -26,7 +26,7 @@ from sse_starlette.sse import AppStatus, EventSourceResponse
 from . import chat as chatmod
 from . import chat_archive, chat_package
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import git_panel, model_comparison, open_with, project_instructions, schedules, semantic_index
+from . import git_panel, model_comparison, open_with, project_instructions, schedules, semantic_index, terminal
 from .browser import browser
 from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
 from . import engine_updates, strata
@@ -53,6 +53,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         scheduler.cancel()
+        terminal.shutdown()
         indexing_stop.set()
         semantic_index.wake.set()
         await turns.shutdown()
@@ -967,6 +968,49 @@ async def chat_workspace(cid: str, assistant: bool = False):
     ctx = _chat_workspace(cid)
     accept = ctx.visible if assistant and ctx.folder_policy else None
     return {"root": str(ctx.root), "files": await asyncio.to_thread(workspace.listing, ctx.root, accept=accept)}
+
+
+@app.get("/api/chats/{cid}/terminal")
+async def chat_terminal_state(cid: str):
+    return terminal.session(cid, _chat_root(cid)).state()
+
+
+@app.get("/api/chats/{cid}/terminal/events")
+async def chat_terminal_events(cid: str, after: int = 0):
+    current = terminal.session(cid, _chat_root(cid))
+
+    async def gen():
+        async for event in current.events(after):
+            yield {"data": json.dumps(event, ensure_ascii=False)}
+    return EventSourceResponse(gen(), ping=15)
+
+
+@app.post("/api/chats/{cid}/terminal/run", status_code=202)
+async def chat_terminal_run(cid: str, body: dict = Body(...)):
+    current = terminal.session(cid, _chat_root(cid))
+    try:
+        current.start(str(body.get("command") or ""))
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+    except OSError as e:
+        raise HTTPException(400, f"Impossibile avviare PowerShell: {e}") from e
+    return current.state()
+
+
+@app.post("/api/chats/{cid}/terminal/stop")
+async def chat_terminal_stop(cid: str):
+    current = terminal.SESSIONS.get(cid)
+    return {"stopped": bool(current and await asyncio.to_thread(current.stop))}
+
+
+@app.post("/api/chats/{cid}/terminal/clear")
+async def chat_terminal_clear(cid: str):
+    current = terminal.SESSIONS.get(cid)
+    if current:
+        current.clear()
+    return {"ok": True}
 
 
 @app.get("/api/open-apps")
