@@ -14,6 +14,7 @@ import SearchSettings from './SearchSettings'
 import { localValue } from './localModels'
 import { originalDocumentUrl, sourceLocation } from './chatSources'
 import DocumentMedia from './DocumentMedia'
+import { notificationsEnabled, notificationsSupported, setNotificationsEnabled } from './notifications'
 
 /* ------------------------------------------------------------------ documenti (RAG) */
 export function DocUploader({ projectId, onDone }) {
@@ -585,8 +586,26 @@ export function SettingsPage() {
         <Field label="Passaggi massimi con i tool per risposta">
           <input className="input" type="number" style={{ width: 120 }} defaultValue={s.chat.max_tool_rounds} onBlur={(e) => save({ chat: { max_tool_rounds: Number(e.target.value) } })} /></Field>
         <Field label="Tema"><Seg value={theme} onChange={setTheme} options={[{ value: 'dark', label: 'Scuro' }, { value: 'light', label: 'Chiaro' }]} /></Field>
+        <NotificationSetting />
       </div>
     </div></div>
+  )
+}
+
+function NotificationSetting() {
+  const { toast } = useApp()
+  const [on, setOn] = useState(notificationsEnabled)
+  const blocked = notificationsSupported() && Notification.permission === 'denied'
+  return (
+    <Field label="Notifiche di sistema" hint={blocked
+      ? 'Le notifiche sono bloccate per Lumen nelle impostazioni del browser.'
+      : 'Avvisa quando un turno in background termina o aspetta un’approvazione o una risposta, se non stai guardando quella chat.'}>
+      <Switch on={on} disabled={!notificationsSupported() || blocked} onChange={async (v) => {
+        const granted = await setNotificationsEnabled(v)
+        setOn(v && granted)
+        if (v && !granted) toast('Il browser non ha concesso il permesso per le notifiche.', 'error')
+      }} />
+    </Field>
   )
 }
 

@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api'
+import { activityChanges, notifyActivity } from './notifications'
 
 const Ctx = createContext(null)
 export const useApp = () => useContext(Ctx)
@@ -136,15 +137,26 @@ export function AppProvider({ children }) {
     if (strataSelected || readyStrataId) refreshStrataModels()
   }, [strataSelected, readyStrataId, refreshStrataModels])
 
+  const lastActivity = useRef(null)
+  const routeRef = useRef(route)
+  routeRef.current = route
   useEffect(() => {
     const source = new EventSource('/api/chat-activity/events')
     source.onmessage = ({ data }) => {
-      setActivity(JSON.parse(data))
+      const current = JSON.parse(data)
+      for (const change of activityChanges(lastActivity.current, current)) {
+        notifyActivity(change, {
+          activeChatId: routeRef.current.page === 'c' ? routeRef.current.id : null,
+          onOpen: (id) => nav(`/c/${id}`),
+        })
+      }
+      lastActivity.current = current
+      setActivity(current)
       refreshChats()
     }
-    source.onerror = () => setActivity(null)
+    source.onerror = () => { lastActivity.current = null; setActivity(null) }
     return () => source.close()
-  }, [refreshChats])
+  }, [refreshChats, nav])
 
   const anyRunning = chats.some((c) => c.running) || Object.keys(running).length > 0
   const useActivityFallback = activity === null
