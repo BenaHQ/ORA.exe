@@ -291,13 +291,93 @@ def pull_request_url(root: Path) -> dict:
     if base == branch:
         raise GitError(f"Sei sul ramo principale ({base}): crea un ramo o un worktree per la pull request.")
     remote_branch = upstream.split("/", 1)[1]
+    log = _git(root, "log", "--format=%s", f"{remote_name}/{base}..HEAD", check=False)
+    subjects = [line.strip() for line in log.splitlines() if line.strip()]
+    title = subjects[-1] if len(subjects) == 1 else remote_branch.replace("-", " ").replace("_", " ").strip().capitalize()
+    body = "\n".join(f"- {line}" for line in reversed(subjects))
+    return {"url": _pr_web_url(remote, base, remote_branch), "base": base, "branch": remote_branch, "kind": remote["kind"],
+            "web": remote["web"], "title": title, "body": body, "commits": len(subjects),
+            "direct": remote["kind"] == "github" and bool(_gh_command() or _github_token())}
+
+
+def _pr_web_url(remote: dict, base: str, branch: str, title: str = "", body: str = "") -> str:
     q = urllib.parse.quote
     if remote["kind"] == "github":
-        url = f"{remote['web']}/compare/{q(base, safe='')}...{q(remote_branch, safe='')}?expand=1"
+        url = f"{remote['web']}/compare/{q(base, safe='')}...{q(branch, safe='')}?expand=1"
+        extra = {"title": title, "body": body}
     else:
-        url = (f"{remote['web']}/-/merge_requests/new?merge_request%5Bsource_branch%5D={q(remote_branch, safe='')}"
+        url = (f"{remote['web']}/-/merge_requests/new?merge_request%5Bsource_branch%5D={q(branch, safe='')}"
                f"&merge_request%5Btarget_branch%5D={q(base, safe='')}")
-    return {"url": url, "base": base, "branch": remote_branch, "kind": remote["kind"]}
+        extra = {"merge_request[title]": title, "merge_request[description]": body}
+    extra = {k: v for k, v in extra.items() if v}
+    return url + ("&" + urllib.parse.urlencode(extra) if extra else "")
+
+
+# ---------------------------------------------------------------- pull request diretta (come Codex)
+_HTTP_TRANSPORT = None  # per i test
+
+
+def _gh_command() -> list[str] | None:
+    """CLI di GitHub, se installata e già collegata all'account (gh auth login)."""
+    exe = shutil.which("gh") or next((str(p) for p in (Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "GitHub CLI" / "gh.exe",)
+                                     if p.is_file()), None)
+    return [exe] if exe else None
+
+
+def _github_token() -> str | None:
+    return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or None
+
+
+def create_pull_request(root: Path, title: str, body: str = "", draft: bool = False) -> dict:
+    """Crea la pull request su GitHub con gh o con un token; altrimenti restituisce la pagina web già compilata."""
+    info = pull_request_url(root)
+    title = (title or "").strip() or info["title"]
+    body = body or ""
+    remote = {"kind": info["kind"], "web": info["web"]}
+    web = _pr_web_url(remote, info["base"], info["branch"], title, body)
+    if info["kind"] != "github":
+        return {"created": False, "url": web, "reason": "Su GitLab la merge request si completa dalla pagina web."}
+    gh = _gh_command()
+    if gh:
+        args = [*gh, "pr", "create", "--base", info["base"], "--head", info["branch"], "--title", title, "--body", body]
+        if draft:
+            args.append("--draft")
+        try:
+            done = subprocess.run(args, cwd=str(root), capture_output=True, timeout=NETWORK_TIMEOUT, env=_env(root),
+                                  creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as e:
+            raise GitError("GitHub non ha risposto in tempo.") from e
+        out = done.stdout.decode("utf-8", "replace") + done.stderr.decode("utf-8", "replace")
+        url = next(iter(re.findall(r"https://\S+/pull/\d+", out)), None)
+        if done.returncode == 0 and url:
+            return {"created": True, "url": url, "via": "gh"}
+        if url and "already exists" in out:
+            return {"created": False, "existing": True, "url": url, "reason": "Esiste già una pull request per questo ramo."}
+        if not _github_token():
+            raise GitError(out.strip().splitlines()[-1] if out.strip() else "gh pr create non riuscito")
+    token = _github_token()
+    if not token:
+        return {"created": False, "url": web,
+                "reason": "Per crearla da qui installa GitHub CLI (winget install GitHub.cli, poi gh auth login) o imposta GH_TOKEN."}
+    import httpx
+    owner_repo = urllib.parse.urlparse(info["web"]).path.strip("/")
+    api = "https://api.github.com" if urllib.parse.urlparse(info["web"]).netloc == "github.com" \
+        else f"https://{urllib.parse.urlparse(info['web']).netloc}/api/v3"
+    try:
+        with httpx.Client(timeout=NETWORK_TIMEOUT, transport=_HTTP_TRANSPORT) as c:
+            r = c.post(f"{api}/repos/{owner_repo}/pulls", json={"title": title, "body": body, "head": info["branch"],
+                                                               "base": info["base"], "draft": bool(draft)},
+                       headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                "X-GitHub-Api-Version": "2022-11-28"})
+    except httpx.HTTPError as e:
+        raise GitError(f"GitHub non raggiungibile: {e}") from e
+    if r.status_code == 201:
+        return {"created": True, "url": r.json()["html_url"], "via": "api"}
+    detail = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+    errors = " ".join(str(e.get("message", "")) for e in detail.get("errors", []) if isinstance(e, dict))
+    if r.status_code == 422 and "already exists" in errors:
+        return {"created": False, "existing": True, "url": web, "reason": "Esiste già una pull request per questo ramo."}
+    raise GitError(f"GitHub ha rifiutato la pull request: {detail.get('message') or r.status_code} {errors}".strip())
 
 
 def init(root: Path) -> dict:

@@ -229,6 +229,49 @@ function WorktreeBar({ chatId, running, onChanged }) {
   )
 }
 
+/** Pull request del ramo: creata direttamente con GitHub CLI o un token, altrimenti la pagina web già compilata. */
+function PullRequestDialog({ chatId, info, onClose }) {
+  const { toast } = useApp()
+  const [title, setTitle] = useState(info.title || '')
+  const [body, setBody] = useState(info.body || '')
+  const [draft, setDraft] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [done, setDone] = useState(null)
+  const open = (url) => window.open(url, '_blank', 'noopener,noreferrer')
+  const create = async () => {
+    setBusy(true)
+    try {
+      const res = await api.post(`/api/chats/${chatId}/git/pull-request`, { title, body, draft })
+      if (res.created) { setDone(res); toast('Pull request creata') }
+      else { if (res.reason) toast(res.reason); open(res.url); onClose() }
+    } catch (e) { toast(e.message, 'error') } finally { setBusy(false) }
+  }
+  const host = info.kind === 'gitlab' ? 'GitLab' : 'GitHub'
+  return (
+    <Modal title={info.kind === 'gitlab' ? 'Merge request' : 'Pull request'} width={560} onClose={onClose} footer={done
+      ? <><button className="btn" onClick={onClose}>Chiudi</button><button className="btn primary" onClick={() => open(done.url)}><ExternalLink size={14} /> Apri su {host}</button></>
+      : <><button className="btn ghost" onClick={onClose}>Annulla</button>
+        <button className="btn primary" disabled={busy || !title.trim()} onClick={create}>
+          {info.direct ? <><GitPullRequest size={14} /> {busy ? 'Creazione…' : 'Crea pull request'}</> : <><ExternalLink size={14} /> Continua su {host}</>}</button></>}>
+      {done ? <div className="col" style={{ gap: 8 }}>
+        <div className="row" style={{ gap: 8 }}><Check size={16} style={{ color: 'var(--primary)' }} /> <b>Pull request creata{draft ? ' come bozza' : ''}</b></div>
+        <a className="mono small" href={done.url} target="_blank" rel="noopener noreferrer">{done.url}</a>
+      </div> : <div className="col" style={{ gap: 10 }}>
+        <div className="small muted"><span className="mono">{info.branch}</span> → <span className="mono">{info.base}</span>
+          {info.commits ? ` · ${info.commits} commit` : ''}</div>
+        <label className="col" style={{ gap: 4 }}><span className="tiny muted">Titolo</span>
+          <input className="input" value={title} autoFocus onChange={(e) => setTitle(e.target.value)} /></label>
+        <label className="col" style={{ gap: 4 }}><span className="tiny muted">Descrizione</span>
+          <textarea className="input" rows={7} value={body} onChange={(e) => setBody(e.target.value)} style={{ resize: 'vertical', minHeight: 140 }} /></label>
+        {info.direct ? <label className="row small" style={{ gap: 8 }}><input type="checkbox" checked={draft} onChange={(e) => setDraft(e.target.checked)} /> Crea come bozza</label>
+          : <div className="tiny muted">{info.kind === 'github'
+            ? <>Per crearla direttamente da Lumen installa GitHub CLI (<span className="mono">winget install GitHub.cli</span>, poi <span className="mono">gh auth login</span>) o imposta la variabile <span className="mono">GH_TOKEN</span>. Intanto si apre la pagina di GitHub già compilata.</>
+            : 'Si apre la pagina di GitLab già compilata.'}</div>}
+      </div>}
+    </Modal>
+  )
+}
+
 function GitView({ chatId, tick, running, onReview }) {
   const { toast } = useApp()
   const [state, setState] = useState(null)
@@ -236,6 +279,7 @@ function GitView({ chatId, tick, running, onReview }) {
   const [diff, setDiff] = useState(null)
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
+  const [pr, setPr] = useState(null)
   const load = useCallback(() => {
     if (!chatId) return
     api.get(`/api/chats/${chatId}/git`).then(setState).catch((e) => setState({ error: e.message }))
@@ -308,9 +352,10 @@ function GitView({ chatId, tick, running, onReview }) {
         {state.upstream && state.remotes.some((r) => r.kind) && <button className="btn sm ghost" disabled={busy}
           title="Apri la pagina per creare una pull request di questo ramo"
           onClick={async () => {
-            try { const pr = await api.get(`/api/chats/${chatId}/git/pull-request`); window.open(pr.url, '_blank', 'noopener,noreferrer') }
+            try { setPr(await api.get(`/api/chats/${chatId}/git/pull-request`)) }
             catch (e) { toast(e.message, 'error') }
           }}><GitPullRequest size={13} /> Pull request</button>}
+        {pr && <PullRequestDialog chatId={chatId} info={pr} onClose={() => setPr(null)} />}
       </div>}
       {files.length === 0 ? <div className="tiny muted git-clean"><Check size={13} /> Nessuna modifica da registrare.</div> : <>
         {files.map((f) => {

@@ -1110,6 +1110,12 @@ async def chat_git_pull_request(cid: str):
     return await _git_call(git_panel.pull_request_url, _chat_root(cid))
 
 
+@app.post("/api/chats/{cid}/git/pull-request", status_code=201)
+async def chat_git_create_pull_request(cid: str, body: dict = Body(default={})):
+    return await _git_call(git_panel.create_pull_request, _chat_root(cid), str(body.get("title") or ""),
+                           str(body.get("body") or ""), bool(body.get("draft")))
+
+
 def _chat_and_project(cid: str) -> tuple[dict, dict | None]:
     c = db.row("SELECT * FROM chats WHERE id=?", (cid,))
     if not c:

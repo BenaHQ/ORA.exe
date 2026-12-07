@@ -1,9 +1,13 @@
+import json
 import shutil
+import sys
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import httpx
 
 from lumen import config, git_panel
 
@@ -112,6 +116,38 @@ class GitPanel(unittest.TestCase):
             pr = git_panel.pull_request_url(self.root)
             self.assertEqual(pr["url"], "https://github.com/utente/progetto/compare/main...funzione?expand=1")
             self.assertEqual(git_panel.remotes(self.root)[0]["url"], "https://github.com/utente/progetto.git")
+
+            self.assertEqual((pr["title"], pr["body"], pr["commits"]), ("Funzione", "", 0))
+            (self.root / "b.txt").write_text("b\n", encoding="utf-8")
+            git_panel.commit(self.root, "Aggiunge b")
+            self.git("update-ref", "refs/remotes/origin/funzione", "HEAD")  # come dopo un push, senza rete
+            pr = git_panel.pull_request_url(self.root)
+            self.assertEqual((pr["title"], pr["body"]), ("Aggiunge b", "- Aggiunge b"))
+
+            with patch.object(git_panel, "_gh_command", return_value=None), patch.dict("os.environ", {"GH_TOKEN": "", "GITHUB_TOKEN": ""}):
+                res = git_panel.create_pull_request(self.root, "Titolo & co", "Corpo")
+            self.assertFalse(res["created"])
+            self.assertIn("title=Titolo+%26+co&body=Corpo", res["url"])
+
+            fake = self.base / "gh.py"
+            fake.write_text("import sys\nassert '--draft' in sys.argv and sys.argv[sys.argv.index('--title') + 1] == 'T'\n"
+                            "print('https://github.com/utente/progetto/pull/7')\n", encoding="utf-8")
+            with patch.object(git_panel, "_gh_command", return_value=[sys.executable, str(fake)]):
+                self.assertEqual(git_panel.create_pull_request(self.root, "T", "", draft=True),
+                                 {"created": True, "url": "https://github.com/utente/progetto/pull/7", "via": "gh"})
+
+            sent = []
+
+            def api(request):
+                sent.append((str(request.url), request.headers["authorization"], json.loads(request.content)))
+                return httpx.Response(201, json={"html_url": "https://github.com/utente/progetto/pull/8"})
+
+            with patch.object(git_panel, "_gh_command", return_value=None), patch.dict("os.environ", {"GH_TOKEN": "segreto"}),                     patch.object(git_panel, "_HTTP_TRANSPORT", httpx.MockTransport(api)):
+                res = git_panel.create_pull_request(self.root, "", "Note")
+            self.assertEqual(res["url"], "https://github.com/utente/progetto/pull/8")
+            self.assertEqual(sent[0][0], "https://api.github.com/repos/utente/progetto/pulls")
+            self.assertEqual(sent[0][1], "Bearer segreto")
+            self.assertEqual(sent[0][2], {"title": "Aggiunge b", "body": "Note", "head": "funzione", "base": "main", "draft": False})
 
     def test_remote_web_urls(self):
         self.assertEqual(git_panel._remote_web("git@github.com:a/b.git"), ("github", "https://github.com/a/b"))

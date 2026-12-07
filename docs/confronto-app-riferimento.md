@@ -33,7 +33,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | CLI Codex e Claude come motore | ✅ | Abbonamenti cloud |
 | Rami della conversazione | ✅ | Crea ramo da qui |
 | Worktree Git isolati per attività parallele | ✅ | Attività → Git → Crea worktree |
-| Push, pull e pull request | ✅ | Attività → Git (PR tramite la pagina di GitHub o GitLab) |
+| Push, pull e pull request | ✅ | Attività → Git: PR creata direttamente con GitHub CLI o `GH_TOKEN`, altrimenti pagina di GitHub/GitLab già compilata |
 | Commenti sul diff riga per riga | ✅ | Attività → Modifiche o Git, poi «Invia al modello» |
 
 ## Unsloth Studio (modelli locali)
@@ -52,4 +52,4 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 
 ## Lacune rimaste
 
-1. **Revisione automatica in cloud** e integrazione diretta con le API di GitHub (Codex): la pull request si apre dalla pagina web.
+1. **Revisione automatica in cloud** (Codex): la revisione la fa il modello scelto in chat, su richiesta.
