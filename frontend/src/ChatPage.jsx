@@ -3,7 +3,7 @@ import {
   BookOpen, CalendarClock, Check, SquareTerminal, ChevronDown, ChevronRight, CircleAlert, Copy, FileCode, GitBranch, Globe, LoaderCircle,
   MemoryStick, Minimize2, Monitor, PanelRight, Pencil, Plug, RefreshCw, Shield, ShieldCheck, Sparkles, Wrench, X,
   Lightbulb, Code, Search, ArrowLeft, ArrowRight, FileText, History, Image as ImageIcon, Link2, ListChecks, Trash2,
-  SquarePen, SearchCheck, FolderOpen, Download,
+  SquarePen, SearchCheck, FolderOpen, Download, AppWindow,
 } from 'lucide-react'
 import { useApp } from './store'
 import { api, submitChatTurn } from './api'
@@ -25,6 +25,7 @@ import { ChatVersionsDialog, EditMessageDialog } from './RevisionDialogs'
 import ChatContextDialog from './ChatContextDialog'
 import QueuedTurnsDialog from './QueuedTurnsDialog'
 import { ChatExportDialog } from './ChatArchiveDialogs'
+import ArtifactPanel, { useArtifacts } from './ArtifactPanel'
 import { contextInput, formatContextNumber, savedContext } from './contextUsage'
 import QuestionCard, { QuestionReceipt } from './QuestionCard'
 import { engineLabel, isChatModel, localSelection, localValue } from './localModels'
@@ -520,6 +521,24 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const [showCompacted, setShowCompacted] = useState(false)
   const { chat, messages, live, loading, streaming, error, revising, revisionFailed, plan, tick, queue, recovered, observe, approve, replyInput, stop } =
     useChatTurns(chatId, setPanel, setActivityTab)
+  const loadedArtifacts = useArtifacts(chat ? chatId : null, tick)
+  const artifacts = useMemo(() => loadedArtifacts || [], [loadedArtifacts])
+  const [artifactPath, setArtifactPath] = useState(null)
+  const seenArtifacts = useRef(null)
+  useEffect(() => {
+    // Alla prima lettura registra i file già presenti; poi apre il pannello quando il modello ne crea o aggiorna uno.
+    if (!loadedArtifacts) return
+    const known = seenArtifacts.current
+    const now = new Map(artifacts.map((a) => [a.path, a.updated]))
+    seenArtifacts.current = now
+    if (!known) return
+    const fresh = artifacts.find((a) => known.get(a.path) !== a.updated)
+    if (fresh && (panel === null || panel === 'artifact')) {
+      setArtifactPath(fresh.path)
+      setPanel('artifact')
+    }
+  }, [artifacts, loadedArtifacts, panel])
+  useEffect(() => { seenArtifacts.current = null; setArtifactPath(null) }, [chatId])
   const origin = chat?.meta?.branch
   const project = projects.find((item) => item.id === (chat?.project_id || projectId))
   const restricted = Boolean(project?.folder_policy)
@@ -732,6 +751,8 @@ export default function ChatPage({ chatId, projectId, jump }) {
             onClick={() => setVersionsOpen(true)}><History size={17} /></button>}
           {sourceIndex.all.length > 0 && <button className={`icon-btn ${panel === 'activity' && activityTab === 'sources' ? 'on' : ''}`}
             title="Fonti della chat" onClick={() => openSources(null)}><Link2 size={17} /></button>}
+          {artifacts.length > 0 && <button className={`icon-btn ${panel === 'artifact' ? 'on' : ''}`} title="Anteprima delle pagine create"
+            aria-label="Anteprima delle pagine create" onClick={() => setPanel(panel === 'artifact' ? null : 'artifact')}><AppWindow size={17} /></button>}
           <button className={`icon-btn ${panel === 'activity' ? 'on' : ''}`} title="Avanzamento, file e modifiche" onClick={() => setPanel(panel === 'activity' ? null : 'activity')}><ListChecks size={17} /></button>
           <button className={`icon-btn ${panel === 'browser' ? 'on' : ''}`} title="Browser integrato" onClick={() => setPanel(panel === 'browser' ? null : 'browser')}><Monitor size={17} /></button>
           <button className={`icon-btn ${panel === 'settings' ? 'on' : ''}`} title="Impostazioni chat" onClick={() => setPanel(panel === 'settings' ? null : 'settings')}><PanelRight size={17} /></button>
@@ -838,6 +859,8 @@ export default function ChatPage({ chatId, projectId, jump }) {
       {documentSource && <DocumentSourceDialog source={documentSource} chatId={chatId} onClose={() => setDocumentSource(null)}
         onOpenFile={(file) => { setDocumentSource(null); setSelectedFile(file) }} />}
       {selectedFile && <WorkspaceFileDialog chatId={chatId} file={selectedFile} onClose={() => setSelectedFile(null)} />}
+      {panel === 'artifact' && chat && <ArtifactPanel chatId={chatId} items={artifacts} selected={artifactPath} onSelect={setArtifactPath}
+        tick={tick} onClose={() => setPanel(null)} />}
       {panel === 'browser' && <BrowserPanel onClose={() => setPanel(null)} streaming={streaming} />}
       {review && <Modal title="Avvia esecuzione" className="modal-fixed-actions" width={690}
         onClose={() => { if (!executingProposal) setProposalId(null) }} footer={<>
