@@ -26,7 +26,7 @@ from sse_starlette.sse import AppStatus, EventSourceResponse
 from . import chat as chatmod
 from . import chat_archive, chat_package
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import finetune, git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal, worktrees
+from . import dataset_gen, finetune, git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal, worktrees
 from .browser import browser
 from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
 from . import engine_updates, strata
@@ -1721,6 +1721,20 @@ async def finetune_dataset_rows(name: str, offset: int = 0, limit: int = 50):
 @app.post("/api/finetune/datasets/{name}/rows")
 async def finetune_edit_rows(name: str, body: dict = Body(...)):
     return await _ft_call(finetune.edit_rows, name, body)
+
+
+@app.post("/api/finetune/datasets/{name}/generate")
+async def finetune_generate_rows(name: str, body: dict = Body(...)):
+    import httpx
+    try:
+        return await dataset_gen.generate(name, str(body.get("brief") or ""), int(body.get("count") or 5),
+                                          str(body.get("system") or ""), float(body.get("temperature") or 0.9))
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"Il modello locale non ha risposto: {e}") from e
 
 
 @app.delete("/api/finetune/datasets/{name}")

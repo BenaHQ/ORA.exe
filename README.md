@@ -33,7 +33,7 @@ Requisiti: `uv`, Node.js (solo per compilare l'interfaccia), Chrome o Edge (per 
 | **Conoscenza** | Documenti (PDF, Word, Markdown, HTML, testo) indicizzati in locale con ricerca full-text; globali o per progetto |
 | **Memoria** | Fatti che il modello salva e ritrova tra le chat |
 | **Skill** | Formato SKILL.md (compatibile con Claude Code, importabili) |
-| **Fine-tuning** | Addestramento LoRA, QLoRA o completo con la CLI di Unsloth Studio già installata: dataset da Hugging Face o da file, editor degli esempi (chat, istruzione/risposta, testo) per creare e correggere dataset JSONL, verifica della configurazione e del PC, log in tempo reale, esportazione in GGUF dentro `data/models` per usarlo in chat |
+| **Fine-tuning** | Addestramento LoRA, QLoRA o completo con la CLI di Unsloth Studio già installata: dataset da Hugging Face o da file, editor degli esempi (chat, istruzione/risposta, testo) per creare e correggere dataset JSONL, generazione di nuovi esempi con il modello locale caricato a partire da una descrizione, verifica della configurazione e del PC, log in tempo reale, esportazione in GGUF dentro `data/models` per usarlo in chat |
 | **Anteprima** | Pagine HTML, SVG e Markdown create dal modello in un pannello accanto alla chat, in un iframe isolato, con vista codice e apertura in una finestra a parte |
 | **Plugin** | Pacchetti di skill, comandi / e server MCP nel formato di Claude Code e Cowork: da ZIP, da cartella o dai plugin di Claude già presenti sul PC. I server MCP arrivano spenti |
 | **Tool e MCP** | Ricerca web, lettura pagine, file e Python in una cartella di lavoro, browser integrato, server MCP (stesso JSON di Claude Desktop) |

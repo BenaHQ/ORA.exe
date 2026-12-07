@@ -47,9 +47,9 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Confronto tra modelli | ✅ | Modelli → Confronta |
 | Fine-tuning (LoRA/QLoRA) | ✅ | Fine-tuning (tramite la CLI di Unsloth Studio) |
 | Preparazione dataset | ✅ | Fine-tuning → File sul PC → Nuovo o Modifica (editor degli esempi JSONL/JSON) |
+| Generazione di esempi con un modello (Data Recipes) | ✅ | Editor del dataset → Genera (usa il modello locale caricato) |
 | Esportazione in GGUF dopo l'addestramento | ✅ | Fine-tuning → Esporta |
 
 ## Lacune rimaste
 
-1. **Ricette per generare dataset** con un modello (Unsloth Studio Data Recipes): oggi gli esempi si scrivono a mano o si importano.
-2. **Revisione automatica in cloud** e integrazione diretta con le API di GitHub (Codex): la pull request si apre dalla pagina web.
+1. **Revisione automatica in cloud** e integrazione diretta con le API di GitHub (Codex): la pull request si apre dalla pagina web.

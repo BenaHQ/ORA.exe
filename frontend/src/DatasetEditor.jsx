@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react'
-import { Braces, ChevronLeft, ChevronRight, Plus, Save, Trash2, X } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { Braces, ChevronLeft, ChevronRight, Plus, Save, Sparkles, Square, Trash2, X } from 'lucide-react'
 import { api } from './api'
 import { useApp } from './store'
 import { Modal } from './ui'
@@ -96,6 +96,59 @@ function RowEditor({ value, onSave, onDelete, busy }) {
   )
 }
 
+const BATCH = 5
+
+/** Genera esempi a gruppi con il modello locale caricato, mostrando l'avanzamento. */
+function Generator({ name, onAdded, onClose }) {
+  const { toast, engine } = useApp()
+  const key = `lumen.datasetBrief.${name}`
+  const saved = (() => { try { return JSON.parse(localStorage.getItem(key) || '{}') } catch { return {} } })()
+  const [brief, setBrief] = useState(saved.brief || '')
+  const [system, setSystem] = useState(saved.system || '')
+  const [count, setCount] = useState(saved.count || 20)
+  const [done, setDone] = useState(null)
+  const stop = useRef(false)
+  const ready = engine.status === 'ready'
+  const run = async () => {
+    try { localStorage.setItem(key, JSON.stringify({ brief, system, count })) } catch { /* spazio pieno */ }
+    stop.current = false
+    let added = 0
+    setDone(0)
+    try {
+      while (added < count && !stop.current) {
+        const res = await api.post(`/api/finetune/datasets/${encodeURIComponent(name)}/generate`,
+          { brief, system, count: Math.min(BATCH, count - added) })
+        added += res.added
+        setDone(added)
+        await onAdded(res)
+      }
+      toast(`${added} esempi generati`)
+    } catch (e) { toast(e.message, 'error') }
+    finally { setDone(null) }
+  }
+  const running = done != null
+  return (
+    <div className="ds-gen col" style={{ gap: 8 }}>
+      <div className="row" style={{ gap: 6 }}><Sparkles size={15} style={{ color: 'var(--primary)' }} /><b className="small grow">Genera esempi con il modello</b>
+        <button type="button" className="icon-btn sm" aria-label="Chiudi" disabled={running} onClick={onClose}><X size={14} /></button></div>
+      <textarea className="input" rows={3} value={brief} disabled={running} aria-label="Descrizione degli esempi"
+        placeholder="Che esempi servono? Es. domande dei clienti su spedizioni e resi di un negozio online, con risposte cortesi e precise in italiano." onChange={(e) => setBrief(e.target.value)} />
+      <div className="row" style={{ gap: 8 }}>
+        <input className="input grow" value={system} disabled={running} aria-label="Prompt di sistema (facoltativo)"
+          placeholder="Prompt di sistema da includere (facoltativo)" onChange={(e) => setSystem(e.target.value)} />
+        <input className="input" type="number" min={1} max={200} style={{ width: 90 }} value={count} disabled={running} aria-label="Quanti esempi"
+          onChange={(e) => setCount(Math.max(1, Math.min(200, Number(e.target.value) || 1)))} />
+        {running
+          ? <button type="button" className="btn sm" onClick={() => { stop.current = true }}><Square size={12} /> Ferma ({done}/{count})</button>
+          : <button type="button" className="btn sm primary" disabled={!ready || !brief.trim()} onClick={run}
+            title={ready ? 'Usa il modello caricato' : 'Carica prima un modello locale'}><Sparkles size={13} /> Genera</button>}
+      </div>
+      {running && <div className="meter"><i style={{ width: `${Math.round((done / count) * 100)}%` }} /></div>}
+      <div className="tiny muted">{ready ? 'Usa il modello locale caricato, a gruppi di 5. Ricontrolla gli esempi prima di addestrare: i modelli piccoli sbagliano.' : 'Carica un modello locale (Modelli) per generare gli esempi.'}</div>
+    </div>
+  )
+}
+
 export default function DatasetEditor({ name, onClose, onChanged }) {
   const { toast } = useApp()
   const [page, setPage] = useState(null)
@@ -103,6 +156,7 @@ export default function DatasetEditor({ name, onClose, onChanged }) {
   const [open, setOpen] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [generating, setGenerating] = useState(false)
   const load = useCallback(async (at) => {
     try { setPage(await api.get(`/api/finetune/datasets/${encodeURIComponent(name)}/rows?offset=${at}&limit=${PAGE}`)); setError('') }
     catch (e) { setError(e.message) }
@@ -130,8 +184,14 @@ export default function DatasetEditor({ name, onClose, onChanged }) {
         <button className="btn sm ghost" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))} aria-label="Pagina precedente"><ChevronLeft size={14} /></button>
         <span className="tiny muted">{total ? `${offset + 1}–${Math.min(total, offset + PAGE)}` : '0'}</span>
         <button className="btn sm ghost" disabled={offset + PAGE >= total} onClick={() => setOffset(offset + PAGE)} aria-label="Pagina successiva"><ChevronRight size={14} /></button>
+        <button className="btn sm" disabled={!page || generating} onClick={() => setGenerating(true)}><Sparkles size={13} /> Genera</button>
         <button className="btn sm primary" disabled={busy || !page} onClick={add}><Plus size={13} /> Nuovo esempio</button>
       </div>}>
+      {generating && page && <Generator name={name} onClose={() => setGenerating(false)} onAdded={async (res) => {
+        onChanged?.()
+        const at = Math.floor(Math.max(0, res.total - 1) / PAGE) * PAGE
+        if (at === offset) await load(at); else setOffset(at)
+      }} />}
       {error ? <div className="small" role="alert" style={{ color: 'var(--danger)' }}>{error}</div>
         : !page ? <div className="tiny muted">Caricamento…</div>
           : !page.rows.length ? <div className="act-empty"><Braces size={26} /><div>Il dataset è vuoto. Aggiungi il primo esempio: una domanda e la risposta che il modello dovrebbe dare.</div></div>

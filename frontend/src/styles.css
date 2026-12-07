@@ -891,3 +891,4 @@ button.att-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .ds-msg { display: flex; flex-direction: column; gap: 4px; }
 .ds-editor textarea { width: 100%; resize: vertical; }
 .ds-msg select.input { width: auto; min-width: 130px; }
+.ds-gen { padding: 12px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card-2); }
