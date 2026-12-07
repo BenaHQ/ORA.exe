@@ -865,3 +865,17 @@ button.att-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .artifact-md { padding: 14px 18px; }
 .artifact-code { margin: 0; flex: 1; border-radius: 0; white-space: pre-wrap; word-break: break-word; }
 @media (max-width: 760px) { .side-panel.artifact-panel, .side-panel.artifact-panel.wide { width: 100%; min-width: 0; } }
+
+/* Commenti sulle righe del confronto */
+.diff > .diff-row > div:first-child { padding: 0 12px; white-space: pre; position: relative; }
+.diff.commentable > .diff-row > div:first-child { padding-left: 26px; }
+.diff-add-comment { position: absolute; left: 4px; top: 50%; transform: translateY(-50%); width: 18px; height: 16px; display: none; align-items: center; justify-content: center;
+  border: 0; border-radius: 4px; background: var(--primary); color: var(--primary-fg, #fff); cursor: pointer; padding: 0; }
+.diff-row > div:first-child:hover .diff-add-comment, .diff-add-comment:focus-visible { display: inline-flex; }
+.diff-comment, .diff-comment-edit { margin: 4px 10px 6px 26px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--card);
+  font-family: var(--font); font-size: 12.5px; white-space: pre-wrap; color: var(--fg); }
+.diff-comment { display: flex; gap: 8px; align-items: flex-start; }
+.diff-comment-edit { display: flex; flex-direction: column; gap: 6px; }
+.diff-comment-edit textarea { width: 100%; resize: vertical; font-size: 12.5px; }
+.diff-comments-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--primary-soft); color: var(--fg); }
+.diff > .diff-row { padding: 0; white-space: normal; }

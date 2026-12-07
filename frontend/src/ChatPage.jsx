@@ -855,7 +855,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
       {panel === 'activity' && <ActivityPanel chatId={chatId} plan={plan} running={streaming} tick={tick} tab={activityTab}
         setTab={(tab) => { setActivityTab(tab); setSourceTurn(null) }} onClose={() => setPanel(null)}
         sources={sources} filtered={Boolean(filteredSources)} onShowAll={() => setSourceTurn(null)} onDocument={setDocumentSource}
-        onReview={async (text) => { if (await send(text, [])) toast('Richiesta di revisione inviata') }} />}
+        onReview={async (text) => { const ok = await send(text, []); if (ok) toast('Richiesta inviata al modello'); return ok }} />}
       {documentSource && <DocumentSourceDialog source={documentSource} chatId={chatId} onClose={() => setDocumentSource(null)}
         onOpenFile={(file) => { setDocumentSource(null); setSelectedFile(file) }} />}
       {selectedFile && <WorkspaceFileDialog chatId={chatId} file={selectedFile} onClose={() => setSelectedFile(null)} />}

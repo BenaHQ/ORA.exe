@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import {
   ArrowLeft, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleDot, FilePlus2, FileMinus2, FilePen, FileText, Folder,
-  ArrowDown, ArrowUp, CloudDownload, GitPullRequest, ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe, SearchCheck, ListChecks, MemoryStick, RefreshCw, Undo2, X,
+  ArrowDown, ArrowUp, CloudDownload, GitPullRequest, ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe, MessageSquarePlus, MessageSquare, Send, Trash2, SearchCheck, ListChecks, MemoryStick, RefreshCw, Undo2, X,
 } from 'lucide-react'
 import { api, fmtBytes, timeAgo } from './api'
 import Markdown from './Markdown'
@@ -327,7 +327,7 @@ function GitView({ chatId, tick, running, onReview }) {
               {isOpen && (!diff ? <div className="tiny muted change-action">Caricamento…</div>
                 : diff.error ? <div className="tiny change-action" style={{ color: 'var(--danger)' }}>{diff.error}</div>
                   : diff.binary ? <div className="tiny muted change-action">File binario: confronto testuale non disponibile.</div>
-                    : diff.diff ? <Diff text={diff.diff} /> : <div className="tiny muted change-action">Nessuna differenza testuale.</div>)}
+                    : diff.diff ? <Diff text={diff.diff} path={f.path} /> : <div className="tiny muted change-action">Nessuna differenza testuale.</div>)}
               {isOpen && <div className="change-action row">
                 <button className="btn sm ghost" disabled={busy || running} onClick={() => discard(f)}
                   title={f.status === 'untracked' || f.status === 'added' ? 'Sposta il file nel Cestino' : 'Riporta il file all’ultimo commit'}>
@@ -365,11 +365,122 @@ function GitView({ chatId, tick, running, onReview }) {
 }
 
 /* ------------------------------------------------------------------ modifiche */
-function Diff({ text }) {
+/* Commenti sulle righe del confronto, come nella revisione di Codex: si raccolgono e si inviano al modello in un colpo solo. */
+const DiffComments = createContext(null)
+
+function useDiffComments(chatId) {
+  const key = `lumen.diffComments.${chatId}`
+  const [items, setItems] = useState([])
+  useEffect(() => {
+    try { setItems(JSON.parse(localStorage.getItem(key) || '[]')) } catch { setItems([]) }
+  }, [key])
+  const save = useCallback((fn) => setItems((cur) => {
+    const next = fn(cur)
+    try { next.length ? localStorage.setItem(key, JSON.stringify(next)) : localStorage.removeItem(key) } catch { /* spazio pieno */ }
+    return next
+  }), [key])
+  return useMemo(() => ({
+    items,
+    add: (c) => save((cur) => [...cur, { ...c, id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}` }]),
+    remove: (id) => save((cur) => cur.filter((c) => c.id !== id)),
+    clear: () => save(() => []),
+  }), [items, save])
+}
+
+export function diffCommentsPrompt(items) {
+  const byFile = new Map()
+  for (const c of items) byFile.set(c.path, [...(byFile.get(c.path) || []), c])
+  const parts = ['Ho dei commenti sulle modifiche ai file. Applicali uno per uno, poi riassumi cosa hai cambiato.']
+  for (const [path, list] of byFile) {
+    parts.push(`\n### ${path}`)
+    for (const c of list.sort((a, b) => a.line - b.line)) {
+      const where = c.side === 'old' ? `riga ${c.line} della versione precedente` : `riga ${c.line}`
+      parts.push(`- ${where}: \`${c.code.trim().slice(0, 160)}\`\n  ${c.text.replace(/\n/g, '\n  ')}`)
+    }
+  }
+  return parts.join('\n')
+}
+
+/** Numera le righe di un diff unificato: n = riga nel file nuovo, o = riga nel vecchio. */
+function numberDiff(text) {
+  let o = 0
+  let n = 0
+  let inHunk = false
+  return text.split('\n').map((ln) => {
+    const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(ln)
+    if (h) { o = +h[1]; n = +h[2]; inHunk = true; return { ln, cls: 'hunk' } }
+    if (!inHunk || ln.startsWith('\\')) return { ln, cls: ln.startsWith('+++') || ln.startsWith('---') || ln.startsWith('diff ') || ln.startsWith('index ') ? 'hunk' : '' }
+    if (ln.startsWith('+')) return { ln, cls: 'add', line: n++, side: 'new' }
+    if (ln.startsWith('-')) return { ln, cls: 'del', line: o++, side: 'old' }
+    o++
+    return { ln, cls: '', line: n++, side: 'new' }
+  })
+}
+
+function Diff({ text, path }) {
+  const comments = useContext(DiffComments)
+  const [draft, setDraft] = useState(null)
+  const rows = useMemo(() => numberDiff(text), [text])
+  const canComment = !!(comments && path)
+  const mine = canComment ? comments.items.filter((c) => c.path === path) : []
+  const submit = () => {
+    if (!draft.text.trim()) return
+    comments.add({ path, line: draft.line, side: draft.side, code: draft.code.slice(1), text: draft.text.trim() })
+    setDraft(null)
+  }
   return (
-    <pre className="diff">{text.split('\n').map((ln, i) => (
-      <div key={i} className={ln.startsWith('+') ? 'add' : ln.startsWith('-') ? 'del' : ln.startsWith('@@') ? 'hunk' : ''}>{ln || ' '}</div>
-    ))}</pre>
+    <pre className={`diff ${canComment ? 'commentable' : ''}`}>{rows.map((r, i) => {
+      const here = r.line != null ? mine.filter((c) => c.line === r.line && c.side === r.side) : []
+      const open = draft && draft.i === i
+      return (
+        <div key={i} className="diff-row">
+          <div className={r.cls}>
+            {canComment && r.line != null && <button type="button" className="diff-add-comment" title={`Commenta la riga ${r.line}`}
+              aria-label={`Commenta la riga ${r.line}`} onClick={() => setDraft({ i, line: r.line, side: r.side, code: r.ln, text: '' })}>
+              <MessageSquarePlus size={11} /></button>}
+            {r.ln || ' '}
+          </div>
+          {here.map((c) => (
+            <div key={c.id} className="diff-comment"><MessageSquare size={12} className="muted" />
+              <span className="grow">{c.text}</span>
+              <button type="button" className="icon-btn sm" title="Elimina il commento" aria-label="Elimina il commento" onClick={() => comments.remove(c.id)}><Trash2 size={12} /></button>
+            </div>
+          ))}
+          {open && <div className="diff-comment-edit">
+            <textarea className="input" rows={2} autoFocus placeholder="Cosa va cambiato in questa riga?" value={draft.text}
+              onChange={(e) => setDraft({ ...draft, text: e.target.value })}
+              onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) submit(); if (e.key === 'Escape') setDraft(null) }} />
+            <div className="row" style={{ justifyContent: 'flex-end', gap: 6 }}>
+              <button type="button" className="btn sm ghost" onClick={() => setDraft(null)}>Annulla</button>
+              <button type="button" className="btn sm primary" disabled={!draft.text.trim()} onClick={submit}>Aggiungi commento</button>
+            </div>
+          </div>}
+        </div>
+      )
+    })}</pre>
+  )
+}
+
+function CommentsBar({ running, onReview }) {
+  const comments = useContext(DiffComments)
+  const { toast } = useApp()
+  const [busy, setBusy] = useState(false)
+  if (!comments?.items.length) return null
+  const n = comments.items.length
+  return (
+    <div className="diff-comments-bar">
+      <MessageSquare size={14} />
+      <span className="small grow">{n === 1 ? '1 commento' : `${n} commenti`} sulle modifiche</span>
+      <button className="btn sm ghost" disabled={busy} title="Elimina tutti i commenti" onClick={() => { if (confirm('Eliminare tutti i commenti?')) comments.clear() }}>
+        <Trash2 size={13} /></button>
+      {onReview && <button className="btn sm primary" disabled={busy || running} title={running ? 'Attendi la fine della risposta in corso' : 'Invia i commenti al modello'}
+        onClick={async () => {
+          setBusy(true)
+          try { if (await onReview(diffCommentsPrompt(comments.items))) comments.clear() }
+          catch (e) { toast(e.message, 'error') }
+          finally { setBusy(false) }
+        }}><Send size={13} /> Invia al modello</button>}
+    </div>
   )
 }
 
@@ -420,7 +531,7 @@ function ChangesView({ changes, chatId, running, onRestored }) {
             </button>
             {isOpen && <>
               {c.binary ? <div className="tiny muted change-action">Confronto testuale non disponibile · {timeAgo(c.updated)}</div>
-                : c.diff ? <Diff text={c.diff} />
+                : c.diff ? <Diff text={c.diff} path={c.path} />
                   : <div className="tiny muted change-action">Nessuna differenza riga per riga.</div>}
               <div className="change-action">
                 {c.undo ? <button className="btn sm" disabled={running} onClick={() => { setError(''); setPicked(c) }}>
@@ -553,6 +664,7 @@ export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab
     return () => { active = false }
   }, [chatId, revision])
   const changedPaths = useMemo(() => new Set((changes || []).filter((c) => c.kind !== 'deleted').map((c) => c.path)), [changes])
+  const comments = useDiffComments(chatId)
   const tabs = [
     { id: 'plan', label: 'Avanzamento', n: plan?.length ? `${plan.filter((p) => p.status === 'completed').length}/${plan.length}` : '' },
     { id: 'files', label: 'File' },
@@ -569,6 +681,8 @@ export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab
         </div>
         <button className="icon-btn sm" onClick={onClose}><X size={15} /></button>
       </div>
+      <DiffComments.Provider value={chatId ? comments : null}>
+      {(tab === 'changes' || tab === 'git') && <CommentsBar running={running} onReview={onReview} />}
       <div className="act-body">
         {tab === 'plan' && <PlanView plan={plan} running={running} />}
         {tab === 'files' && <FilesView chatId={chatId} tick={revision} changedPaths={changedPaths} />}
@@ -577,6 +691,7 @@ export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab
         {tab === 'git' && <GitView chatId={chatId} tick={revision} running={running} onReview={onReview} />}
         {tab === 'sources' && <SourcesView chatId={chatId} sources={sources} filtered={filtered} onShowAll={onShowAll} onDocument={onDocument} />}
       </div>
+      </DiffComments.Provider>
     </div>
   )
 }
