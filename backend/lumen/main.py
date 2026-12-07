@@ -26,7 +26,7 @@ from sse_starlette.sse import AppStatus, EventSourceResponse
 from . import chat as chatmod
 from . import chat_archive, chat_package
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import git_panel, model_comparison, project_instructions, schedules, semantic_index
+from . import git_panel, model_comparison, open_with, project_instructions, schedules, semantic_index
 from .browser import browser
 from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
 from . import engine_updates, strata
@@ -967,6 +967,20 @@ async def chat_workspace(cid: str, assistant: bool = False):
     ctx = _chat_workspace(cid)
     accept = ctx.visible if assistant and ctx.folder_policy else None
     return {"root": str(ctx.root), "files": await asyncio.to_thread(workspace.listing, ctx.root, accept=accept)}
+
+
+@app.get("/api/open-apps")
+async def open_apps():
+    return await asyncio.to_thread(open_with.available)
+
+
+@app.post("/api/chats/{cid}/workspace/open")
+async def chat_workspace_open(cid: str, body: dict = Body(...)):
+    try:
+        await asyncio.to_thread(open_with.open_folder, str(body.get("app") or ""), _chat_root(cid))
+    except (OSError, ValueError) as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
 
 
 async def _git_call(fn, *args):

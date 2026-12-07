@@ -8,6 +8,7 @@ import { useApp } from './store'
 import { api, submitChatTurn } from './api'
 import Composer from './Composer'
 import ActivityPanel, { DocumentSourceDialog, WorkspaceFileDialog } from './ActivityPanel'
+import OpenInMenu from './OpenInMenu'
 import { GuardBadge, GuardOpinion } from './GuardPanel'
 import Markdown from './Markdown'
 import ModelPicker, { EnginePill, loadModel } from './ModelPicker'
@@ -687,6 +688,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
           <ModelPicker restricted={restricted} />
           <EnginePill />
           <div className="spacer" />
+          {chat && <OpenInMenu chatId={chatId} compact />}
           {chat && <button className="icon-btn" title="Versioni della chat" aria-label="Versioni della chat"
             onClick={() => setVersionsOpen(true)}><History size={17} /></button>}
           {sourceIndex.all.length > 0 && <button className={`icon-btn ${panel === 'activity' && activityTab === 'sources' ? 'on' : ''}`}

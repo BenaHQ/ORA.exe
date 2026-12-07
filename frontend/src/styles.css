@@ -815,3 +815,4 @@ button.att-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .act-subhead { padding: 12px 12px 4px; text-transform: uppercase; letter-spacing: .04em; font-weight: 600; }
 .git-log-row { display: flex; align-items: center; gap: 8px; padding: 6px 12px; }
 .git-log-row:hover { background: var(--hover); }
+.open-in-menu { right: 0; top: calc(100% + 6px); width: 230px; padding: 6px; }

@@ -9,6 +9,7 @@ import { Modal } from './ui'
 import { useApp } from './store'
 import { archiveAssetUrl, originalDocumentUrl, sourceLocation } from './chatSources'
 import DocumentMedia from './DocumentMedia'
+import OpenInMenu from './OpenInMenu'
 
 /* ------------------------------------------------------------------ avanzamento */
 function PlanView({ plan, running }) {
@@ -151,7 +152,7 @@ function FilesView({ chatId, tick, changedPaths }) {
       <div className="act-toolbar">
         <span className="tiny muted ellipsis grow mono" title={data?.root}>{data?.root || ''}</span>
         <button className="icon-btn sm" title="Aggiorna" onClick={load}><RefreshCw size={13} /></button>
-        <button className="btn sm ghost" onClick={() => api.post(`/api/chats/${chatId}/workspace/reveal`, {})}>Apri</button>
+        <OpenInMenu chatId={chatId} />
       </div>
       {data && data.files.length === 0 && <div className="act-empty"><Folder size={26} /><div>Cartella vuota. Allega file o chiedi al modello di crearne.</div></div>}
       {data && data.files.length > 0 && <div className="tree"><TreeNode node={tree} depth={0} onOpen={setOpen} changed={changedPaths} /></div>}
