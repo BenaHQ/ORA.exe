@@ -102,7 +102,17 @@ function tokenAt(text, caret) {
 }
 
 /* ------------------------------------------------------------------ composer */
-export default function Composer({ onSend, onStop, onQueue, onContext, streaming, blocked, placeholder, autoFocus, initial, chatId, projectId, context, queued = 0 }) {
+/** Comando / integrato: si esegue scegliendolo dal menu oppure inviando "/nome argomento".
+ * Una skill con lo stesso nome ha la precedenza. */
+function matchCommand(text, commands, skills) {
+  const m = text.match(/^\/(\S+)(?:\s+([\s\S]*))?$/)
+  if (!m) return null
+  const command = commands.find((c) => c.name === m[1].toLowerCase())
+  if (!command || (skills || []).some((s) => s.slug === command.name)) return null
+  return { command, arg: (m[2] || '').trim() }
+}
+
+export default function Composer({ onSend, onStop, onQueue, onContext, streaming, blocked, placeholder, autoFocus, initial, chatId, projectId, context, queued = 0, commands = [] }) {
   const { options, setOptions, setChatMemory, engine, endpoints, toast, chats, projects, models } = useApp()
   const [text, setText] = useState(initial || '')
   const [images, setImages] = useState([])
@@ -143,9 +153,13 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
       return (sugg.files || []).filter((f) => f.path.toLowerCase().includes(tok.query)).slice(0, 8)
         .map((f) => ({ key: f.path, label: f.path, hint: fmtBytes(f.size), insert: `@${f.path} ` }))
     }
-    return (sugg.skillList || []).filter((s) => s.enabled !== false && (s.slug.toLowerCase().includes(tok.query) || (s.name || '').toLowerCase().includes(tok.query)))
-      .slice(0, 8).map((s) => ({ key: s.slug, label: `/${s.slug}`, hint: s.description, insert: `/${s.slug} ` }))
-  }, [tok, sugg.files, sugg.skillList])
+    const skills = (sugg.skillList || []).filter((s) => s.enabled !== false && (s.slug.toLowerCase().includes(tok.query) || (s.name || '').toLowerCase().includes(tok.query)))
+      .slice(0, 8).map((s) => ({ key: `skill:${s.slug}`, label: `/${s.slug}`, hint: s.description, insert: `/${s.slug} `, icon: Sparkles, group: 'Skill' }))
+    const taken = new Set((sugg.skillList || []).map((s) => s.slug))
+    const builtin = commands.filter((c) => !taken.has(c.name) && (c.name.includes(tok.query) || c.hint.toLowerCase().includes(tok.query)))
+      .map((c) => ({ key: `cmd:${c.name}`, label: `/${c.name}${c.arg ? ` ${c.arg}` : ''}`, hint: c.hint, icon: c.icon, command: c, group: 'Comandi' }))
+    return [...builtin, ...skills]
+  }, [tok, sugg.files, sugg.skillList, commands])
 
   const updateTok = (value, caret) => {
     const t = tokenAt(value, caret)
@@ -154,9 +168,22 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
   }
   const pick = (it) => {
     if (!tok || !it) return
-    const next = text.slice(0, tok.start) + it.insert + text.slice(tok.end)
+    if (it.command && !it.command.arg) {
+      const rest = text.slice(tok.end).trim()
+      setTok(null)
+      runCommand(it.command, rest)
+      return
+    }
+    const insert = it.insert ?? `/${it.command.name} `
+    const next = text.slice(0, tok.start) + insert + text.slice(tok.end)
     setText(next); setTok(null)
-    requestAnimationFrame(() => { const el = ta.current; const pos = tok.start + it.insert.length; el?.focus(); el?.setSelectionRange(pos, pos) })
+    requestAnimationFrame(() => { const el = ta.current; const pos = tok.start + insert.length; el?.focus(); el?.setSelectionRange(pos, pos) })
+  }
+  const runCommand = async (command, arg) => {
+    const before = text
+    try {
+      if (await command.run(arg) !== false) setText((draft) => draft === before ? '' : draft)
+    } catch (e) { toast(e.message, 'error') }
   }
 
   const toggle = (id) => {
@@ -166,6 +193,12 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
     setOptions({ tools: [...s] })
   }
   const send = async () => {
+    const invoked = !images.length && !files.length && matchCommand(text.trim(), commands, sugg.skillList)
+    if (invoked) {
+      setTok(null)
+      await runCommand(invoked.command, invoked.arg)
+      return
+    }
     if (sending || blocked || (!text.trim() && !images.length && !files.length)) return
     if (planning && isCli) {
       toast('Per la modalità Piano scegli un modello locale o API.', 'error')
@@ -214,18 +247,22 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
     <div className="composer" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); addFiles(e.dataTransfer.files) }}>
       {tok && (
         <div className="mention-pop">
-          <div className="menu-head">{tok.kind === '@' ? 'File della cartella di lavoro' : 'Skill'}</div>
+          {tok.kind === '@' && <div className="menu-head">File della cartella di lavoro</div>}
           {items.length === 0 && <div className="tiny muted" style={{ padding: '4px 10px 8px' }}>
-            {tok.kind === '@' ? (chatId ? (sugg.files === null ? 'Caricamento…' : 'Nessun file corrispondente') : 'La cartella di lavoro esiste dal primo messaggio della chat') : (sugg.skillList === null ? 'Caricamento…' : 'Nessuna skill corrispondente')}
+            {tok.kind === '@' ? (chatId ? (sugg.files === null ? 'Caricamento…' : 'Nessun file corrispondente') : 'La cartella di lavoro esiste dal primo messaggio della chat') : (sugg.skillList === null ? 'Caricamento…' : 'Nessun comando o skill corrispondente')}
           </div>}
-          {items.map((it, i) => (
-            <div key={it.key} className={`menu-item ${i === sel ? 'focus' : ''}`} style={{ cursor: 'pointer' }}
-              onMouseDown={(e) => { e.preventDefault(); pick(it) }} onMouseEnter={() => setSel(i)}>
-              {tok.kind === '@' ? <FileText size={14} className="muted" /> : <Sparkles size={14} className="muted" />}
-              <span className="ellipsis mono small">{it.label}</span>
-              <span className="grow tiny faint ellipsis" style={{ textAlign: 'right' }}>{it.hint}</span>
+          {items.map((it, i) => {
+            const Icon = it.icon || FileText
+            return <div key={it.key}>
+              {it.group && it.group !== items[i - 1]?.group && <div className="menu-head">{it.group}</div>}
+              <div className={`menu-item ${i === sel ? 'focus' : ''}`} style={{ cursor: 'pointer' }}
+                onMouseDown={(e) => { e.preventDefault(); pick(it) }} onMouseEnter={() => setSel(i)}>
+                <Icon size={14} className="muted" />
+                <span className="ellipsis mono small">{it.label}</span>
+                <span className="grow tiny faint ellipsis" style={{ textAlign: 'right' }}>{it.hint}</span>
+              </div>
             </div>
-          ))}
+          })}
         </div>
       )}
       {(images.length > 0 || files.length > 0) && <div className="attach-row">
@@ -236,7 +273,7 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
             <div className="tiny faint">{fmtBytes(f.size)}</div></div>
           <button onClick={() => setFiles(files.filter((_, k) => k !== i))}><X size={12} /></button></div>)}
       </div>}
-      <textarea ref={ta} rows={1} value={text} placeholder={placeholder || (streaming ? 'Scrivi il prossimo messaggio: parte quando il modello ha finito…' : 'Scrivi un messaggio… (@ per citare un file, / per una skill)')}
+      <textarea ref={ta} rows={1} value={text} placeholder={placeholder || (streaming ? 'Scrivi il prossimo messaggio: parte quando il modello ha finito…' : 'Scrivi un messaggio… (@ per citare un file, / per comandi e skill)')}
         onChange={(e) => { setText(e.target.value); updateTok(e.target.value, e.target.selectionStart) }}
         onClick={(e) => updateTok(text, e.currentTarget.selectionStart)}
         onBlur={() => setTimeout(() => setTok(null), 120)}

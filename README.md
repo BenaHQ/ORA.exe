@@ -88,6 +88,10 @@ Dal pulsante **Apri in** puoi aprire la stessa cartella in Esplora file, Windows
 
 In **Impostazioni → Chat → Notifiche di sistema** puoi ricevere un avviso quando un turno in background termina o aspetta un'approvazione.
 
+### Comandi /
+
+Scrivendo **/** all'inizio del messaggio compaiono i comandi della chat e le skill. `/nuova`, `/piano`, `/compatta`, `/terminale`, `/file`, `/git`, `/versioni` ed `/esporta` aprono la funzione corrispondente. `/revisione [su cosa concentrarsi]` chiede al modello una code review delle modifiche Git non registrate. `/pianifica [richiesta]` crea un'attività pianificata con quel testo. Se una skill ha lo stesso nome di un comando, vale la skill.
+
 ### Ricerca nelle conversazioni
 
 Con **Ctrl+K** cerca nei titoli e nel testo di messaggi, risposte, chiarimenti e risultati degli strumenti. I risultati testuali mostrano un estratto e aprono il messaggio, anche se il suo contesto è stato compattato. Dalla ricerca rapida puoi restringere i risultati alla chat aperta.

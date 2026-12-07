@@ -172,6 +172,14 @@ const GIT_KIND = {
   conflict: { label: 'Conflitto', cls: 'red', letter: '!' },
 }
 
+/** Testo della richiesta di code review con il diff delle modifiche non registrate della cartella di lavoro. */
+export async function gitReviewPrompt(chatId, focus = '') {
+  const r = await api.get(`/api/chats/${chatId}/git/review`)
+  const omitted = r.omitted.length ? `\n\nFile esclusi per lunghezza: ${r.omitted.join(', ')}.` : ''
+  const extra = focus.trim() ? `\n\nConcentrati su: ${focus.trim()}` : ''
+  return `Fai una code review delle modifiche non ancora registrate nella cartella di lavoro (ramo ${r.branch}, ${r.files} file). Segnala bug, rischi e miglioramenti in ordine di gravità, citando file e righe. Non modificare i file.${extra}${omitted}\n\n${FENCE}diff\n${r.diff}\n${FENCE}`
+}
+
 function GitView({ chatId, tick, running, onReview }) {
   const { toast } = useApp()
   const [state, setState] = useState(null)
@@ -199,9 +207,7 @@ function GitView({ chatId, tick, running, onReview }) {
   const review = async () => {
     setBusy(true)
     try {
-      const r = await api.get(`/api/chats/${chatId}/git/review`)
-      const omitted = r.omitted.length ? `\n\nFile esclusi per lunghezza: ${r.omitted.join(', ')}.` : ''
-      await onReview(`Fai una code review delle modifiche non ancora registrate nella cartella di lavoro (ramo ${r.branch}, ${r.files} file). Segnala bug, rischi e miglioramenti in ordine di gravità, citando file e righe. Non modificare i file.${omitted}\n\n${FENCE}diff\n${r.diff}\n${FENCE}`)
+      await onReview(await gitReviewPrompt(chatId))
     } catch (e) { toast(e.message, 'error') } finally { setBusy(false) }
   }
   const commit = () => act(() => api.post(`/api/chats/${chatId}/git/commit`, { message }), () => { setMessage(''); setOpen(null); toast('Commit registrato') })

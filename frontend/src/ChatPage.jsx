@@ -3,11 +3,12 @@ import {
   BookOpen, CalendarClock, Check, SquareTerminal, ChevronDown, ChevronRight, CircleAlert, Copy, FileCode, GitBranch, Globe, LoaderCircle,
   MemoryStick, Minimize2, Monitor, PanelRight, Pencil, Plug, RefreshCw, Shield, ShieldCheck, Sparkles, Wrench, X,
   Lightbulb, Code, Search, ArrowLeft, ArrowRight, FileText, History, Image as ImageIcon, Link2, ListChecks, Trash2,
+  SquarePen, SearchCheck, FolderOpen, Download,
 } from 'lucide-react'
 import { useApp } from './store'
 import { api, submitChatTurn } from './api'
 import Composer from './Composer'
-import ActivityPanel, { DocumentSourceDialog, WorkspaceFileDialog } from './ActivityPanel'
+import ActivityPanel, { DocumentSourceDialog, WorkspaceFileDialog, gitReviewPrompt } from './ActivityPanel'
 import OpenInMenu from './OpenInMenu'
 import TerminalPanel from './TerminalPanel'
 import { ScheduleEditor } from './SchedulesPage'
@@ -23,6 +24,7 @@ import { MobileSidebarToggle } from './Sidebar'
 import { ChatVersionsDialog, EditMessageDialog } from './RevisionDialogs'
 import ChatContextDialog from './ChatContextDialog'
 import QueuedTurnsDialog from './QueuedTurnsDialog'
+import { ChatExportDialog } from './ChatArchiveDialogs'
 import { contextInput, formatContextNumber, savedContext } from './contextUsage'
 import QuestionCard, { QuestionReceipt } from './QuestionCard'
 import { engineLabel, isChatModel, localSelection, localValue } from './localModels'
@@ -510,6 +512,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const [versionsOpen, setVersionsOpen] = useState(false)
   const [contextOpen, setContextOpen] = useState(false)
   const [queueOpen, setQueueOpen] = useState(false)
+  const [exportOpen, setExportOpen] = useState(false)
   const [revisionSubmitting, setRevisionSubmitting] = useState(false)
   const [recoverySubmitting, setRecoverySubmitting] = useState(false)
   const [proposalId, setProposalId] = useState(null)
@@ -687,6 +690,28 @@ export default function ChatPage({ chatId, projectId, jump }) {
     } finally { setRevisionSubmitting(false) }
   }
 
+  const openActivity = (tab) => { setActivityTab(tab); setSourceTurn(null); setPanel('activity') }
+  const commands = [
+    { name: 'nuova', hint: 'Nuova chat', icon: SquarePen, run: () => nav(projectId || chat?.project_id ? `/p/${chat?.project_id || projectId}` : '/') },
+    { name: 'piano', hint: options.planning ? 'Disattiva la modalità Piano' : 'Attiva la modalità Piano', icon: ListChecks,
+      run: () => setOptions((previous) => ({ ...previous, planning: !previous.planning })) },
+    { name: 'pianifica', arg: '[richiesta]', hint: 'Crea un’attività pianificata', icon: CalendarClock,
+      run: (arg) => setScheduleMessage({ content: arg }) },
+    ...(chat ? [
+      { name: 'compatta', hint: 'Gestisci e compatta il contesto', icon: Minimize2, run: () => setContextOpen(true) },
+      { name: 'revisione', arg: '[su cosa concentrarsi]', hint: 'Code review delle modifiche Git non registrate', icon: SearchCheck,
+        run: async (arg) => {
+          if (streaming) { toast('Attendi la fine del turno in corso.', 'error'); return false }
+          return send(await gitReviewPrompt(chatId, arg), [])
+        } },
+      { name: 'terminale', hint: 'Apri o chiudi il terminale (Ctrl+J)', icon: SquareTerminal, run: () => setTerminalOpen((v) => !v) },
+      { name: 'file', hint: 'File della cartella di lavoro', icon: FolderOpen, run: () => openActivity('files') },
+      { name: 'git', hint: 'Stato Git e commit', icon: GitBranch, run: () => openActivity('git') },
+      { name: 'versioni', hint: 'Versioni della chat', icon: History, run: () => setVersionsOpen(true) },
+      { name: 'esporta', hint: 'Esporta la chat (Markdown, JSON, ZIP)', icon: Download, run: () => setExportOpen(true) },
+    ] : []),
+  ]
+
   const context = live?.context ? { ...live.context, pending: true } : savedContext(messages)
   const chatModels = models.filter(isChatModel)
   const needModel = (options.model || 'local') === 'local' && engine.status === 'idle'
@@ -800,8 +825,8 @@ export default function ChatPage({ chatId, projectId, jump }) {
             onContext={chat ? () => setContextOpen(true) : undefined}
             placeholder={live?.input ? 'Il turno aspetta la risposta nella scheda della domanda…'
               : revising ? 'Scrivi un messaggio da inviare dopo la risposta…' : undefined}
-            autoFocus={!jump} initial={editText} chatId={chatId} projectId={chat?.project_id || projectId} context={context} queued={queue.count} />
-          <div className="composer-hint">Invio per inviare · Maiusc+Invio a capo · @ per citare un file · / per le skill · trascina qualsiasi file</div>
+            autoFocus={!jump} initial={editText} chatId={chatId} projectId={chat?.project_id || projectId} context={context} queued={queue.count} commands={commands} />
+          <div className="composer-hint">Invio per inviare · Maiusc+Invio a capo · @ per citare un file · / per comandi e skill · trascina qualsiasi file</div>
         </div>
         {terminalOpen && chat && <TerminalPanel chatId={chatId} onClose={() => setTerminalOpen(false)} />}
       </div>
@@ -835,6 +860,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
         onRestored={() => { setVersionsOpen(false); setSubmittedDraft(null); stick.current = true; observe(true); toast('Versione ripristinata') }} />}
       {contextOpen && chat && <ChatContextDialog chat={chat} messages={messages} context={context} running={streaming}
         onClose={() => setContextOpen(false)} onChanged={() => observe()} />}
+      {exportOpen && chat && <ChatExportDialog chatId={chatId} onClose={() => setExportOpen(false)} />}
       {queueOpen && <QueuedTurnsDialog chatId={chatId} items={queue.items} onClose={() => setQueueOpen(false)} />}
     </div>
   )
