@@ -1,0 +1,198 @@
+# Lumen Studio
+
+Un'app locale in stile Unsloth Studio (senza la parte di training) per usare modelli GGUF in locale con **llama.cpp** o **Strata**, più gli abbonamenti Claude / ChatGPT / Gemini (via Antigravity) tramite le loro CLI ufficiali.
+
+## Avvio
+
+```powershell
+.\start.ps1
+```
+
+La prima volta prepara l'ambiente Python (con `uv`) e compila l'interfaccia, poi apre l'app in una finestra di Chrome senza barre. Opzioni:
+
+- `-NoBrowser` avvia solo il server (http://127.0.0.1:8890)
+- `-Rebuild` ricompila l'interfaccia
+
+Chiudere la finestra non ferma l'app: il server (e il modello caricato) restano attivi e Lumen compare nella tray di Windows. Dall'icona: clic per riaprire la finestra, tasto destro per vedere il modello caricato, scaricarlo (libera la VRAM) o uscire.
+
+Per fermare tutto (app ed engine) anche da terminale:
+
+```powershell
+.\stop.ps1
+```
+
+Requisiti: `uv`, Node.js (solo per compilare l'interfaccia), Chrome o Edge (per il browser integrato).
+
+## Cosa c'è
+
+| Sezione | Cosa fa |
+|---|---|
+| **Chat** | Streaming, ragionamento comprimibile con livello di effort (per i modelli locali i livelli sono letti dal chat template; per Claude, Codex e Antigravity si sceglie modello ed effort dal selettore), immagini (modelli con mmproj), statistiche tok/s, modifica/rigenera, compattazione del contesto automatica e manuale |
+| **Modelli** | I tuoi GGUF (cache Hugging Face, Unsloth Studio, `data/models`) con stima "sta in GPU / GPU+RAM"; ricerca e download dall'hub HF con proiettore visione |
+| **Engine e tuning** | Una pagina per modello: scegli l'engine (llama.cpp o Strata) e regoli i parametri raggruppati (contesto, KV cache, MoE/offload, batch, ragionamento, visione, speculative decoding, RoPE, avanzate). Comando generato visibile, log in tempo reale, benchmark con storico. Le impostazioni restano salvate per modello e per engine |
+| **Conoscenza** | Documenti (PDF, Word, Markdown, HTML, testo) indicizzati in locale con ricerca full-text; globali o per progetto |
+| **Memoria** | Fatti che il modello salva e ritrova tra le chat |
+| **Skill** | Formato SKILL.md (compatibile con Claude Code, importabili) |
+| **Tool e MCP** | Ricerca web, lettura pagine, file e Python in una cartella di lavoro, browser integrato, server MCP (stesso JSON di Claude Desktop) |
+| **Progetti** | Istruzioni, documenti e cartella di lavoro condivisi dalle chat del progetto |
+
+In **Modelli → Confronta** puoi inviare lo stesso prompt a due, tre o quattro modelli locali o API. Scegli una prova per un controllo rapido o tre per confrontare le mediane. Lumen conserva risposte, tempi, conteggi disponibili ed errori nella cronologia del confronto.
+
+In **Modelli**, i GGUF numerati compaiono come un’unica voce. Il catalogo conta le parti con lo stesso nome e lo stesso totale e indica quelle mancanti prima del caricamento. Per le immagini cerca il proiettore associato nella cartella del modello o nella radice del suo snapshot Hugging Face. Se l’abbinamento è ambiguo puoi impostare il file in **Engine e tuning**.
+
+In **Download** puoi mettere in pausa un trasferimento e riprenderlo anche dopo aver riavviato Lumen. Ogni trasferimento resta legato alla revisione Hugging Face da cui è iniziato. Lumen conserva le sottocartelle dello snapshot e aggiunge al catalogo ogni file dopo il controllo della dimensione e, quando disponibile, dell’impronta pubblicata dall’hub.
+
+Con **MOSS Transcribe** e **audio.cpp** installati, **Modelli → Trascrivi** restituisce il testo con tempi e parlanti quando disponibili. Puoi anche allegare un file audio in chat o chiedere all’assistente di leggerlo dalla cartella di lavoro. La conversione e la trascrizione avvengono sul PC. Il modello scelto per la chat riceve il testo trascritto. Nei progetti con permessi attivi l’assistente legge soltanto i file autorizzati.
+
+Con **Qwen Image 2.1**, encoder di testo e VAE già nel catalogo, **Modelli → Genera** produce un PNG con stable-diffusion.cpp. Puoi scegliere dimensioni, passaggi e seed. In chat, **Strumenti → Immagini locali** permette al modello di generare un PNG nella cartella di lavoro. La dimensione predefinita in chat è 256×256 per ridurre la pressione sulla VRAM. Le regole di scrittura del progetto si applicano anche al PNG generato e i file esistenti vengono conservati.
+
+### Permessi
+
+Le modalità **Chiedi**, **Intelligente**, **Automatico** e **Accesso completo** determinano le richieste di conferma. Puoi scegliere eccezioni per i singoli tool. Durante la chat la richiesta appare nella conversazione.
+
+Il browser integrato usa un profilo separato dal tuo Chrome e non scrive mai nei campi password.
+
+In **Modifica progetto → Applica permessi cartella** puoi scegliere l’accesso predefinito dell’assistente e aggiungere eccezioni per le sottocartelle. Vince la regola del percorso più specifico. Le regole valgono anche per le citazioni `@file` e la copia delle risorse delle skill. Per allegare file, consenti la lettura di `allegati`.
+
+La modalità usa modelli locali o API. Per il progetto disattiva le CLI, Python, il browser integrato per l’assistente e le chiamate MCP, che usano permessi propri. Le azioni dirette dell’utente nella scheda File e i contenuti già presenti nella cronologia restano accessibili.
+
+Lo strumento **Eliminazione file** chiede conferma per ogni file anche con **Accesso completo**. Se il file cambia durante l’attesa, serve una nuova conferma. La scheda **Attività → Modifiche** conserva il ripristino quando è disponibile una copia del file.
+
+### Turni in background
+
+Puoi cambiare chat, ricaricare la pagina o chiudere la finestra mentre un turno è attivo. Quando riapri la chat, ritrovi la risposta in corso, le richieste di approvazione e i messaggi in coda. **Interrompi** ferma il turno corrente. I messaggi in coda partono in ordine quando quel turno termina.
+
+Fai clic sul conteggio accanto al campo di composizione per vedere l’ordine dei messaggi in coda, modificarne il testo o rimuoverli prima che partano.
+
+Da **Attività delle chat** nella barra laterale vedi i turni in corso, i messaggi in coda e le chat che attendono una risposta o un’approvazione. Seleziona una voce per aprire la chat e intervenire.
+
+I modelli locali e API con supporto agli strumenti possono chiedere chiarimenti nella scheda **Domande del modello**. Scegli un’opzione, scrivi una risposta libera o salta la richiesta per far proseguire il turno. Le risposte inviate entrano nella cronologia.
+
+Dopo un riavvio del backend, **Richieste recuperate** mostra i messaggi rimasti in coda e i turni interrotti, con la bozza della risposta quando disponibile. Con **Invia** o **Riprendi** scegli cosa eseguire con il modello selezionato. Lumen continua dalla cronologia salvata e chiede una nuova approvazione quando lo prevedono i permessi della chat.
+
+### Ricerca nelle conversazioni
+
+Con **Ctrl+K** cerca nei titoli e nel testo di messaggi, risposte, chiarimenti e risultati degli strumenti. I risultati testuali mostrano un estratto e aprono il messaggio, anche se il suo contesto è stato compattato. Dalla ricerca rapida puoi restringere i risultati alla chat aperta.
+
+### Modalità Piano
+
+Attiva **Piano** nel composer con un modello locale o API. Gli strumenti attivi possono consultare file, documenti, memoria e fonti web pubbliche. Il modello può preparare una proposta e aggiornare l’avanzamento della consultazione nel pannello Attività.
+
+Con **Rivedi ed esegui il piano** puoi leggere la proposta e avviare un nuovo turno con il modello selezionato. L’esecuzione riceve il testo confermato e usa i permessi correnti. Per aggiornare una proposta, invia un altro messaggio in modalità Piano.
+
+### Modelli locali nelle chat
+
+Nel selettore **Modelli locali** scegli l’engine e il modello. Quando invii il messaggio, Lumen usa il profilo di **Engine e tuning** e carica il modello se serve. Un turno che richiede un altro modello aspetta che l’engine si liberi. La chat ricorda l’ultimo modello usato, anche quando nel frattempo ne hai caricato un altro.
+
+Puoi passare a un modello API o CLI nella stessa conversazione. Il modello scelto riceve la cronologia della chat secondo le capacità della connessione.
+
+### Rami della conversazione
+
+Usa **Crea ramo da qui** su un messaggio per aprire una nuova chat con la storia fino a quel punto. Dal menu della chat puoi copiare l’intera conversazione. Nel ramo puoi scegliere un altro modello e tornare alla chat di origine dal collegamento sotto il selettore.
+
+Le chat di progetto condividono la cartella di lavoro. Per una chat autonoma puoi copiare i file correnti in una cartella separata. La copia riflette lo stato attuale dei file e usa le esclusioni della vista File.
+
+### Contesto della conversazione
+
+Da **Impostazioni chat → Gestisci contesto** puoi leggere il riassunto attivo, scegliere un modello locale o API per compattare e ripristinare il contesto integrale. Lumen conserva i messaggi originali e include nella compattazione il testo degli allegati e i risultati degli strumenti. Dopo il ripristino continua a valere la soglia di compattazione automatica.
+
+L’icona del contesto accanto al campo di scrittura apre lo stesso pannello. Per i modelli locali e API vedi il conteggio in ingresso e in uscita quando il modello li comunica e la stima per componente preparata da Lumen. Se cambi modello, il pannello mostra la nuova finestra disponibile accanto ai dati della richiesta precedente. Per le CLI mostra i caratteri del testo preparato da Lumen e se la sessione è stata ripresa.
+
+Quando una CLI deve aprire una nuova sessione, riceve il riassunto e la cronologia ancora attiva, inclusi i risultati degli strumenti. Se il contesto supera il limite di invio di Lumen, il pannello **Gestisci contesto** permette di compattarlo prima di riprovare.
+
+### Revisione delle modifiche ai file
+
+In **Avanzamento, file e modifiche → Modifiche** puoi aprire il diff di un file. **Annulla ultima modifica** mostra il cambiamento da annullare prima della conferma. Lumen può ripristinare i file modificati o eliminati e rimuovere quelli creati, quando ha potuto registrare le versioni necessarie. Se il file è cambiato dopo l’ultima modifica registrata, l’operazione si ferma.
+
+Le versioni utilizzabili per il ripristino vengono salvate per i nuovi turni e per file fino a 256 KiB, entro il budget di acquisizione della cartella. I diff delle chat precedenti restano consultabili.
+
+### Memoria e skill nei progetti
+
+In **Modifica progetto → File di istruzioni** puoi scegliere `AGENTS.md` o `CLAUDE.md` dalla radice della cartella. Lumen legge il file all’inizio di ogni turno, secondo i permessi di lettura del progetto, e lo aggiunge alle istruzioni scritte nell’app. Dalla pagina del progetto puoi aprire l’anteprima. Il limite è 16 KiB di testo UTF-8.
+
+La pagina **Memoria** permette di assegnare un ricordo a un progetto, dargli priorità e risalire alla chat che lo ha salvato. Nelle chat di progetto il modello cerca nei ricordi globali e in quelli del progetto. Quando salva un ricordo, l'ambito predefinito è il progetto della chat. Puoi disattivare il richiamo nelle impostazioni della singola chat.
+
+In **Skill** puoi importare pacchetti da `~/.claude/skills`, `~/.agents/skills` o dalla cartella skill di Codex e visualizzare i file inclusi. Nelle impostazioni di un progetto puoi scegliere quali skill rendere disponibili. Con i modelli che usano gli strumenti di Lumen, una skill caricata può leggere le sue risorse testuali o copiarne una nella cartella di lavoro, secondo i permessi della chat.
+
+**Importa pacchetto** accetta uno ZIP, un file `.skill` o un singolo `SKILL.md`. Ogni archivio installa una skill e conserva i file contenuti nella cartella del manifest. Se l’identificativo è già presente, puoi sceglierne un altro. **Esporta ZIP** scarica il manifest originale e le risorse della skill.
+
+### Ricerca web e fonti
+
+Il pannello **Fonti** raccoglie i risultati web e i passaggi consultati nei documenti. Le citazioni ai documenti aprono l’estratto salvato nella chat. Per i PDF indicizzati per pagina puoi aprire anche l’originale alla pagina corrispondente. In **Conoscenza**, **Aggiorna indice** verifica il contenuto dei documenti già caricati prima di indicizzarli per pagina.
+
+Su Windows, Lumen usa l’OCR locale sulle pagine PDF prive di testo incorporato. Le pagine riconosciute sono contrassegnate con **OCR** in ricerca e nelle fonti della chat. Il riconoscimento usa le lingue OCR installate in Windows e dà precedenza alle preferenze del profilo. Se alcune pagine non vengono elaborate, **Aggiorna indice** ripete il riconoscimento dal PDF archiviato.
+
+Lo stesso OCR legge i PDF allegati o citati in chat e i PDF aperti dall’assistente nella cartella di lavoro. Clicca sul nome dell’allegato nel messaggio per sfogliare il testo pagina per pagina. Con lo strumento **File** attivo puoi chiedere anche al modello di leggere una singola pagina. Nei progetti con permessi attivi la lettura dell’assistente avviene solo per i percorsi autorizzati.
+
+Per gli allegati lunghi, Lumen indicizza il testo completo nella chat e passa al modello gli estratti pertinenti alla richiesta, entro lo spazio stimato disponibile. Puoi chiedere un altro passaggio in un turno successivo o indicare il nome del file e la pagina. L’archivio segue la versione della conversazione e può essere consultato anche dopo una compattazione.
+
+Le citazioni dei file della chat aprono l’estratto salvato, con il numero di pagina e l’indicazione OCR quando disponibili. **Apri pagina del PDF** verifica che il file corrisponda alla versione citata prima di mostrare l’anteprima.
+
+In **Impostazioni → Ricerca web** puoi scegliere regione, numero di risultati e motore. DDGS è il motore predefinito. Per Brave Search API indica il nome della variabile d'ambiente che contiene la chiave e avvia Lumen con la variabile già disponibile.
+
+Il lettore web segue fino a cinque reindirizzamenti e legge risposte fino a 8 MB. In modalità **Chiedi**, aprire un indirizzo locale con il lettore richiede conferma.
+
+## Connessioni API
+
+In **Impostazioni → Connessioni API**, scegli il tipo di connessione. Per un server compatibile con OpenAI, usa l'URL di base del server, ad esempio `http://127.0.0.1:1234/v1`. Per Anthropic Messages e Gemini GenerateContent Lumen propone gli indirizzi ufficiali. Inserisci l'ID del modello oppure importalo dal catalogo restituito dal server. I modelli salvati appaiono in **Modelli via API** nel selettore della chat.
+
+Se il server richiede una chiave, indica il **nome** della variabile d'ambiente e avvia Lumen con la variabile già disponibile. Esempi comuni sono `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` e `GEMINI_API_KEY`. Lumen salva il nome della variabile e legge il valore a ogni connessione. Per un server remoto con autenticazione, usa HTTPS.
+
+Le connessioni API usano lo streaming per le risposte testuali. In **Impostazioni per modello** puoi modificare finestra di contesto, budget di generazione, immagini e strumenti senza cambiare i predefiniti per gli altri modelli. Un campo numerico vuoto eredita la connessione. Per un server compatibile con OpenAI puoi scegliere il parametro usato per il budget.
+
+Il catalogo mostra i dati dichiarati quando disponibili per Anthropic, Gemini e OpenRouter. Usa **Applica dati del catalogo** per copiarli nel profilo e regola i limiti prima di salvare. Quando selezioni un modello API, Lumen invia il contesto della chat al server indicato e applica i permessi ai tool disponibili per quel modello.
+
+## Engine
+
+**llama.cpp**: viene usato il `llama-server` installato da Unsloth Studio (rilevato da solo, con le librerie CUDA). Puoi indicarne un altro in Impostazioni.
+
+Default scelti in base ai benchmark su RTX 5060 Laptop 8 GB:
+
+| Modello | Config | Generazione | Prefill |
+|---|---|---|---|
+| Inkling 2 Mini IQ3_XXS | `--fit on`, 32k, KV q8_0 | ~20–21 tok/s | ~430 tok/s |
+| Inkling 2 Mini | `-cmoe` | 16 tok/s | 326 tok/s |
+| Inkling 2 Mini | + DSpark | 7 tok/s | — |
+| Gemma 4 26B-A4B Q4_K_XL | `--fit on`, 32k | 40 tok/s | 420 tok/s |
+| Gemma 4 26B-A4B Q4_K_XL | + MTP | **48 tok/s** | 380 tok/s |
+
+Per questo il draft MTP si attiva da solo quando è presente accanto al modello, DSpark no.
+
+**Strata** ([Niko1221/Strata](https://github.com/Niko1221/Strata), MIT): supportato ma non ancora installato. Nella pagina Engine, scegliendo Strata compare il pulsante di installazione, che esegue l'installer ufficiale dopo una conferma. In alternativa:
+
+```powershell
+irm https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+```
+
+## Abbonamenti cloud
+
+L'app lancia le CLI ufficiali, con il tuo login: nessun token passa da Lumen. Installale e fai il login una volta nel terminale, poi sceglile dal selettore modelli in chat.
+
+```powershell
+irm https://claude.ai/install.ps1 | iex
+```
+
+```powershell
+npm.cmd install -g @openai/codex
+```
+
+```powershell
+winget install Google.AntigravityCLI
+```
+
+Poi `claude` (`/login`), `codex.cmd login`, `agy` (al primo avvio accedi con Google).
+
+In **Impostazioni → Abbonamenti cloud → Approvazioni di Codex nella chat**, puoi usare il protocollo app-server in modalità **Chiedi**. Le richieste di comando, modifica file e rete appaiono nella conversazione e ogni conferma vale per una singola richiesta. Codex parte dalla propria sandbox in sola lettura. I comandi approvati seguono le regole della CLI. Per i progetti con permessi cartella, scegli un modello locale o API.
+
+`npm.cmd` e `codex.cmd` evitano l'errore "l'esecuzione di script è disabilitata" di PowerShell; in alternativa, una volta sola: `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
+Per Google si usa **Antigravity CLI** (`agy`) e non più la Gemini CLI, che non accetta più il login Google per gli account personali. Lumen la lancia in modalità headless (`--input-format stream-json --output-format stream-json`): i tool che in Antigravity richiedono approvazione vengono rifiutati, a meno di regole `permissions.allow` in `~/.gemini/antigravity-cli/settings.json`. Le chat vecchie che usavano Gemini passano da sole ad Antigravity.
+
+## Dati
+
+Tutto resta in `data/`: database SQLite (chat, progetti, memoria, indice documenti), `settings.json`, `mcp.json`, skill, download, profilo del browser. L'ambiente Python sta in `%LOCALAPPDATA%\LumenStudio\venv` (percorso corto, necessario su Windows).
+
+## Struttura
+
+- `backend/lumen/`: FastAPI. `engines.py` (schemi parametri e processi), `chat.py` (loop agente, compattazione, CLI), `tools.py` (strumenti e permessi), `rag.py`, `models_hub.py`, `mcp_client.py`, `browser.py`, `skills.py`
+- `frontend/src/`: React + Vite. Stile e token di colore ripresi da Unsloth Studio (verde `#17b88b`, Inter / Space Grotesk / JetBrains Mono, tema scuro e chiaro)

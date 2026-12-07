@@ -1,0 +1,224 @@
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { api } from './api'
+
+const Ctx = createContext(null)
+export const useApp = () => useContext(Ctx)
+
+const DEFAULT_OPTIONS = {
+  model: 'local',
+  tools: ['web', 'knowledge', 'memory', 'skills'],
+  thinking: true,
+  system_prompt: '',
+  sampling: { temperature: 0.7, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1.0, presence_penalty: 0, max_tokens: 0 },
+}
+
+function load(key, fallback) {
+  try { const v = localStorage.getItem(key); return v ? { ...fallback, ...JSON.parse(v) } : fallback } catch { return fallback }
+}
+
+function parseRoute() {
+  const h = window.location.hash.replace(/^#\/?/, '')
+  const [path, query] = h.split('?', 2)
+  const [page, id] = path.split('/')
+  const params = new URLSearchParams(query)
+  const messageId = page === 'c' ? params.get('message') : null
+  const memoryId = page === 'memory' ? params.get('ricordo') : null
+  return { page: page || 'chat', id: id || null, messageId, memoryId }
+}
+
+export function AppProvider({ children }) {
+  const [route, setRoute] = useState(parseRoute)
+  const [engine, setEngine] = useState({ status: 'idle' })
+  const [system, setSystem] = useState(null)
+  const [models, setModels] = useState([])
+  const [chats, setChats] = useState([])
+  const [projects, setProjects] = useState([])
+  const [providers, setProviders] = useState([])
+  const [endpoints, setEndpoints] = useState([])
+  const [toasts, setToasts] = useState([])
+  const [theme, setThemeState] = useState(() => document.documentElement.dataset.theme || 'dark')
+  const [options, setOptionsState] = useState(() => load('lumen-options', DEFAULT_OPTIONS))
+  const [running, setRunning] = useState({})
+  const [activity, setActivity] = useState(null)
+  const [loaded, setLoaded] = useState({})
+  const [strataModels, setStrataModels] = useState([])
+  const [strataModelsError, setStrataModelsError] = useState('')
+  const strataRequest = useRef(null)
+  const [palette, setPalette] = useState(false)
+  const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 900)
+  const toastId = useRef(0)
+  const memoryWrites = useRef(new Map())
+
+  useEffect(() => {
+    const f = () => setRoute(parseRoute())
+    window.addEventListener('hashchange', f)
+    return () => window.removeEventListener('hashchange', f)
+  }, [])
+
+  const nav = useCallback((path) => {
+    if (window.matchMedia('(max-width: 900px)').matches) setSidebarOpen(false)
+    if (window.location.hash === `#${path}`) setRoute(parseRoute())
+    else window.location.hash = path
+  }, [])
+
+  const toast = useCallback((text, kind = 'info') => {
+    const id = ++toastId.current
+    setToasts((t) => [...t, { id, text, kind }])
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' ? 6000 : 3200)
+  }, [])
+
+  const setTheme = useCallback((t) => {
+    document.documentElement.dataset.theme = t
+    try { localStorage.setItem('lumen-theme', t) } catch { /* empty */ }
+    setThemeState(t)
+  }, [])
+
+  const setOptions = useCallback((patch) => {
+    setOptionsState((o) => {
+      const n = typeof patch === 'function' ? patch(o) : { ...o, ...patch }
+      try { localStorage.setItem('lumen-options', JSON.stringify(n)) } catch { /* empty */ }
+      return n
+    })
+  }, [])
+
+  const setChatMemory = useCallback(async (id, enabled) => {
+    const apply = (value) => setOptions((o) => {
+      const groups = new Set(o.tools || [])
+      if (value) groups.add('memory')
+      else groups.delete('memory')
+      return { ...o, use_memory: value, tools: [...groups] }
+    })
+    apply(enabled)
+    if (!id) return
+    const path = `/api/chats/${id}`
+    const before = memoryWrites.current.get(id) || Promise.resolve()
+    const write = before.catch(() => {}).then(() => api.put(path, { use_memory: enabled }))
+    memoryWrites.current.set(id, write)
+    const route = window.location.hash
+    try {
+      await write
+    } catch (e) {
+      toast(e.message, 'error')
+      let restored = !enabled
+      try {
+        const saved = (await api.get(path)).chat?.meta?.options
+        restored = saved?.use_memory ?? (saved?.tools ? saved.tools.includes('memory') : true)
+      } catch { /* conserve the last known setting */ }
+      if (memoryWrites.current.get(id) === write && window.location.hash === route) apply(restored)
+    } finally {
+      if (memoryWrites.current.get(id) === write) memoryWrites.current.delete(id)
+    }
+  }, [setOptions, toast])
+
+  const mark = useCallback((k) => setLoaded((l) => (l[k] ? l : { ...l, [k]: true })), [])
+  const refreshModels = useCallback(async () => { try { setModels(await api.get('/api/models')); mark('models') } catch { /* empty */ } }, [mark])
+  const refreshStrataModels = useCallback(() => {
+    if (strataRequest.current) return strataRequest.current
+    strataRequest.current = api.get('/api/models/strata')
+      .then((items) => { setStrataModels(items); setStrataModelsError(''); mark('strataModels') })
+      .catch((error) => { setStrataModelsError(error.message); mark('strataModels') })
+      .finally(() => { strataRequest.current = null })
+    return strataRequest.current
+  }, [mark])
+  const refreshChats = useCallback(async () => { try { setChats(await api.get('/api/chats')); mark('chats') } catch { /* empty */ } }, [mark])
+  const refreshProjects = useCallback(async () => { try { setProjects(await api.get('/api/projects')); mark('projects') } catch { /* empty */ } }, [mark])
+  const refreshEngine = useCallback(async () => { try { setEngine(await api.get('/api/engine/status')) } catch { /* empty */ } }, [])
+
+  useEffect(() => {
+    refreshModels(); refreshChats(); refreshProjects()
+    api.get('/api/providers').then((p) => { setProviders(p); mark('providers') }).catch(() => {})
+    api.get('/api/endpoints').then((items) => { if (Array.isArray(items)) setEndpoints(items) }).catch(() => {})
+  }, [refreshModels, refreshChats, refreshProjects, mark])
+
+  const strataSelected = options.model?.startsWith('local:strata:')
+  const readyStrataId = engine.engine === 'strata' && engine.status === 'ready' ? engine.model_id : null
+  useEffect(() => {
+    if (strataSelected || readyStrataId) refreshStrataModels()
+  }, [strataSelected, readyStrataId, refreshStrataModels])
+
+  useEffect(() => {
+    const source = new EventSource('/api/chat-activity/events')
+    source.onmessage = ({ data }) => {
+      setActivity(JSON.parse(data))
+      refreshChats()
+    }
+    source.onerror = () => setActivity(null)
+    return () => source.close()
+  }, [refreshChats])
+
+  const anyRunning = chats.some((c) => c.running) || Object.keys(running).length > 0
+  const useActivityFallback = activity === null
+  useEffect(() => {
+    if (!useActivityFallback || !anyRunning) return
+    const iv = setInterval(refreshChats, 4000)
+    return () => clearInterval(iv)
+  }, [anyRunning, refreshChats, useActivityFallback])
+
+  const chatActivity = useMemo(() => {
+    const items = activity ?? chats.filter((chat) => running[chat.id] || chat.running)
+      .map(({ id, title }) => ({ id, title, status: 'running', queued: 0 }))
+    return Object.fromEntries(items.map((item) => [item.id, item]))
+  }, [activity, chats, running])
+
+  useEffect(() => {
+    window.addEventListener('focus', refreshChats)
+    return () => window.removeEventListener('focus', refreshChats)
+  }, [refreshChats])
+
+  useEffect(() => {
+    let alive = true
+    const tick = async () => {
+      try {
+        const s = await api.get('/api/system')
+        if (!alive) return
+        setSystem(s); setEngine(s.engine)
+      } catch { /* backend non raggiungibile */ }
+    }
+    tick()
+    const iv = setInterval(tick, 2500)
+    return () => { alive = false; clearInterval(iv) }
+  }, [])
+
+  // Durante il caricamento di un modello lo stato si aggiorna più spesso, per la barra di avanzamento.
+  const starting = engine.status === 'starting'
+  useEffect(() => {
+    if (!starting) return
+    const iv = setInterval(() => { api.get('/api/engine/status').then(setEngine).catch(() => {}) }, 700)
+    return () => clearInterval(iv)
+  }, [starting])
+
+  // Parametri consigliati: quando si carica un modello diverso, il campionamento prende i suoi valori.
+  const applied = useRef(null)
+  useEffect(() => {
+    if (options.model !== 'local') return
+    const mid = engine.model_id
+    if (!mid || (engine.status !== 'starting' && engine.status !== 'ready')) return
+    // all'apertura dell'app un modello già pronto tiene i parametri attuali
+    if (applied.current === null && engine.status === 'ready') { applied.current = mid; return }
+    if (applied.current === mid) return
+    applied.current = mid
+    const m = models.find((x) => x.id === mid)
+    if (!m?.recommended || options.auto_sampling === false) return
+    setOptions((o) => ({ ...o, sampling: { ...(o.sampling || {}), ...m.recommended.values } }))
+    toast(`Parametri consigliati per ${m.name} applicati`)
+  }, [engine.model_id, engine.status, models, options.model, options.auto_sampling, setOptions, toast])
+
+  const value = useMemo(() => ({
+    route, nav, engine, setEngine, refreshEngine, system, models, refreshModels, strataModels, strataModelsError,
+    refreshStrataModels, chats, refreshChats, projects,
+    refreshProjects, providers, setProviders, endpoints, setEndpoints, toast, theme, setTheme, options, setOptions, setChatMemory, chatActivity, setRunning,
+    sidebarOpen, setSidebarOpen, loaded, palette, setPalette,
+  }), [loaded, palette, route, nav, engine, refreshEngine, system, models, refreshModels, strataModels, strataModelsError,
+    refreshStrataModels, chats, refreshChats, projects, refreshProjects,
+    providers, endpoints, toast, theme, setTheme, options, setOptions, setChatMemory, chatActivity, sidebarOpen])
+
+  return (
+    <Ctx.Provider value={value}>
+      {children}
+      <div className="toasts">
+        {toasts.map((t) => <div key={t.id} className={`toast ${t.kind}`}>
+          <span className={`dot ${t.kind === 'error' ? 'red' : 'green'}`} />{t.text}</div>)}
+      </div>
+    </Ctx.Provider>
+  )
+}

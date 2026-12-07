@@ -1,0 +1,375 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  ArrowLeft, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleDot, FilePlus2, FileMinus2, FilePen, FileText, Folder,
+  ExternalLink, FolderOpen, Globe, ListChecks, MemoryStick, RefreshCw, Undo2, X,
+} from 'lucide-react'
+import { api, fmtBytes, timeAgo } from './api'
+import Markdown from './Markdown'
+import { Modal } from './ui'
+import { useApp } from './store'
+import { archiveAssetUrl, originalDocumentUrl, sourceLocation } from './chatSources'
+import DocumentMedia from './DocumentMedia'
+
+/* ------------------------------------------------------------------ avanzamento */
+function PlanView({ plan, running }) {
+  if (!plan?.length) return (
+    <div className="act-empty"><ListChecks size={26} />
+      <div>Quando il compito richiede più passaggi, qui compare il piano con l'avanzamento.</div>
+      <div className="tiny faint">Con i modelli locali serve almeno uno strumento attivo; Claude e Codex lo mostrano da soli.</div>
+    </div>
+  )
+  const done = plan.filter((p) => p.status === 'completed').length
+  return (
+    <div className="plan">
+      <div className="plan-bar"><div style={{ width: `${(done / plan.length) * 100}%` }} /></div>
+      <div className="tiny muted" style={{ margin: '6px 0 10px' }}>{done} di {plan.length} completati</div>
+      {plan.map((p, i) => (
+        <div key={i} className={`plan-item ${p.status}`}>
+          {p.status === 'completed' ? <Check size={14} /> : p.status === 'in_progress'
+            ? <CircleDot size={14} className={running ? 'pulse' : ''} /> : <Circle size={14} />}
+          <span>{p.content}</span>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ file */
+function buildTree(files) {
+  const root = { dirs: {}, files: [] }
+  for (const f of files) {
+    const parts = f.path.split('/')
+    let node = root
+    for (const d of parts.slice(0, -1)) node = node.dirs[d] ||= { dirs: {}, files: [] }
+    node.files.push({ ...f, name: parts.at(-1) })
+  }
+  return root
+}
+
+function TreeNode({ node, depth, onOpen, changed }) {
+  const [open, setOpen] = useState(() => new Set(depth < 1 ? Object.keys(node.dirs) : []))
+  return (
+    <>
+      {Object.entries(node.dirs).sort(([a], [b]) => a.localeCompare(b)).map(([name, child]) => (
+        <div key={name}>
+          <div className="tree-row" style={{ paddingLeft: 8 + depth * 14 }} onClick={() => setOpen((s) => { const n = new Set(s); n.has(name) ? n.delete(name) : n.add(name); return n })}>
+            {open.has(name) ? <ChevronDown size={13} className="faint" /> : <ChevronRight size={13} className="faint" />}
+            {open.has(name) ? <FolderOpen size={14} className="muted" /> : <Folder size={14} className="muted" />}
+            <span className="ellipsis">{name}</span>
+          </div>
+          {open.has(name) && <TreeNode node={child} depth={depth + 1} onOpen={onOpen} changed={changed} />}
+        </div>
+      ))}
+      {node.files.map((f) => (
+        <div key={f.path} className="tree-row" style={{ paddingLeft: 22 + depth * 14 }} onClick={() => onOpen(f.path)} title={f.path}>
+          <FileText size={14} className="muted" />
+          <span className="ellipsis grow">{f.name}</span>
+          {changed.has(f.path) && <span className="dot green" title="Modificato in questa chat" />}
+          <span className="tiny faint">{fmtBytes(f.size)}</span>
+        </div>
+      ))}
+    </>
+  )
+}
+
+function Preview({ chatId, path, onBack, startPage = 1, sha256 }) {
+  const [page, setPage] = useState(startPage)
+  const [response, setResponse] = useState(null)
+  const isPdf = /\.pdf$/i.test(path)
+  const record = response?.page === page ? response : null
+  const p = record?.file
+  const err = record?.error
+  const pageCount = response?.file?.page_count
+  useEffect(() => {
+    const request = new AbortController()
+    const query = new URLSearchParams({ path })
+    if (isPdf) query.set('page', page)
+    if (sha256) query.set('sha256', sha256)
+    api.get(`/api/chats/${chatId}/workspace/file?${query}`, { signal: request.signal })
+      .then((file) => { if (!request.signal.aborted) setResponse({ page, file }) })
+      .catch((e) => { if (!request.signal.aborted) setResponse({ page, error: e.message }) })
+    return () => request.abort()
+  }, [chatId, path, isPdf, page, sha256])
+  const isMd = /\.(md|markdown)$/i.test(path)
+  const isHtml = /\.html?$/i.test(path)
+  return (
+    <div className="preview">
+      <div className="preview-head">
+        {onBack && <button className="icon-btn sm" title="Indietro" onClick={onBack}><ArrowLeft size={14} /></button>}
+        <span className="ellipsis mono small grow" title={path}>{path}</span>
+        {(!sha256 || p) && <button className="btn sm ghost" onClick={() => api.post(`/api/chats/${chatId}/workspace/reveal`, { path })}>
+          Mostra nella cartella
+        </button>}
+      </div>
+      {pageCount > 0 && <form className="preview-pagination" onSubmit={(event) => {
+        event.preventDefault()
+        const target = Number(new FormData(event.currentTarget).get('page'))
+        if (Number.isInteger(target) && target >= 1 && target <= pageCount) setPage(target)
+      }}>
+        <button type="button" className="icon-btn sm" aria-label="Pagina precedente" disabled={!record || page <= 1}
+          onClick={() => setPage(page - 1)}><ChevronLeft size={15} /></button>
+        <span className="small muted">Pagina</span>
+        <input key={page} className="input preview-page-number" type="number" aria-label="Numero di pagina"
+          name="page" min={1} max={pageCount} defaultValue={page} required disabled={!record} />
+        <span className="small muted">di {pageCount}</span>
+        <button type="submit" className="btn sm ghost" disabled={!record}>Vai</button>
+        <button type="button" className="icon-btn sm" aria-label="Pagina successiva" disabled={!record || page >= pageCount}
+          onClick={() => setPage(page + 1)}><ChevronRight size={15} /></button>
+        {p?.ocr && <span className="badge outline">OCR</span>}
+      </form>}
+      {err && <div className="small" role="alert" style={{ color: 'var(--danger)', padding: 12 }}>{err}</div>}
+      {!p && !err && <div className="tiny muted" style={{ padding: 12 }}>Caricamento…</div>}
+      {p?.kind === 'image' && <div style={{ padding: 12 }}><img src={p.data} alt={path} style={{ maxWidth: '100%', borderRadius: 8 }} /></div>}
+      {p?.kind === 'text' && isHtml && <iframe title={path} className="html-frame" sandbox="allow-scripts" srcDoc={p.text} />}
+      {p?.kind === 'text' && isMd && <div style={{ padding: '4px 14px' }}><Markdown text={p.text} /></div>}
+      {p?.kind === 'text' && !isMd && !isHtml && <pre className="preview-code">{p.text}</pre>}
+      {p?.kind === 'document' && <pre className="preview-code" style={{ whiteSpace: 'pre-wrap' }}>
+        {p.text || 'Nessun testo rilevato.'}
+      </pre>}
+      {p?.kind === 'binary' && <div className="act-empty"><FileText size={24} /><div>Anteprima non disponibile ({fmtBytes(p.size)}).</div></div>}
+    </div>
+  )
+}
+
+export function WorkspaceFileDialog({ chatId, file, onClose }) {
+  return <Modal title={file.name} onClose={onClose} className="modal-fixed-actions" width={720}
+    footer={<button className="btn primary" onClick={onClose}>Chiudi</button>}>
+    <Preview key={file.path} chatId={chatId} path={file.path} startPage={file.page} sha256={file.sha256} />
+  </Modal>
+}
+
+function FilesView({ chatId, tick, changedPaths }) {
+  const [data, setData] = useState(null)
+  const [open, setOpen] = useState(null)
+  const load = useCallback(() => { if (chatId) api.get(`/api/chats/${chatId}/workspace`).then(setData).catch(() => setData({ files: [] })) }, [chatId])
+  useEffect(() => { load() }, [load, tick])
+  const tree = useMemo(() => buildTree(data?.files || []), [data])
+  if (!chatId) return <div className="act-empty"><Folder size={26} /><div>La cartella di lavoro viene creata con il primo messaggio.</div></div>
+  if (open) return <Preview chatId={chatId} path={open} onBack={() => setOpen(null)} />
+  return (
+    <div>
+      <div className="act-toolbar">
+        <span className="tiny muted ellipsis grow mono" title={data?.root}>{data?.root || ''}</span>
+        <button className="icon-btn sm" title="Aggiorna" onClick={load}><RefreshCw size={13} /></button>
+        <button className="btn sm ghost" onClick={() => api.post(`/api/chats/${chatId}/workspace/reveal`, {})}>Apri</button>
+      </div>
+      {data && data.files.length === 0 && <div className="act-empty"><Folder size={26} /><div>Cartella vuota. Allega file o chiedi al modello di crearne.</div></div>}
+      {data && data.files.length > 0 && <div className="tree"><TreeNode node={tree} depth={0} onOpen={setOpen} changed={changedPaths} /></div>}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ modifiche */
+function Diff({ text }) {
+  return (
+    <pre className="diff">{text.split('\n').map((ln, i) => (
+      <div key={i} className={ln.startsWith('+') ? 'add' : ln.startsWith('-') ? 'del' : ln.startsWith('@@') ? 'hunk' : ''}>{ln || ' '}</div>
+    ))}</pre>
+  )
+}
+
+const KIND = {
+  added: { icon: FilePlus2, label: 'Nuovo', cls: 'green' },
+  modified: { icon: FilePen, label: 'Modificato', cls: 'blue' },
+  deleted: { icon: FileMinus2, label: 'Eliminato', cls: 'red' },
+}
+
+function ChangesView({ changes, chatId, running, onRestored }) {
+  const { toast } = useApp()
+  const [open, setOpen] = useState(() => new Set())
+  const [picked, setPicked] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const restore = async () => {
+    setBusy(true); setError('')
+    try {
+      await api.post(`/api/chats/${chatId}/changes/${picked.undo.id}/undo`)
+      onRestored()
+      setPicked(null)
+      toast(picked.undo.kind === 'added' ? 'File creato rimosso' : 'File ripristinato')
+    } catch (e) { setError(e.message) }
+    finally { setBusy(false) }
+  }
+  if (!changes) return <div className="tiny muted" style={{ padding: 14 }}>Caricamento…</div>
+  if (!changes.length) return (
+    <div className="act-empty"><FilePen size={26} /><div>Nessun file creato o modificato in questa chat.</div>
+      <div className="tiny faint">Qui vedrai le differenze, riga per riga, di ogni file toccato dal modello.</div></div>
+  )
+  const tot = changes.reduce((a, c) => [a[0] + c.added, a[1] + c.removed], [0, 0])
+  return (
+    <div>
+      <div className="act-toolbar"><span className="small grow">{changes.length} file</span>
+        <span className="tiny" style={{ color: 'var(--primary)' }}>+{tot[0]}</span><span className="tiny" style={{ color: 'var(--danger)' }}>−{tot[1]}</span></div>
+      {changes.map((c) => {
+        const K = KIND[c.kind] || KIND.modified
+        const isOpen = open.has(c.path)
+        return (
+          <div key={c.path} className="change">
+            <button type="button" className="change-head" aria-expanded={isOpen}
+              onClick={() => setOpen((s) => { const n = new Set(s); n.has(c.path) ? n.delete(c.path) : n.add(c.path); return n })}>
+              {isOpen ? <ChevronDown size={13} className="faint" /> : <ChevronRight size={13} className="faint" />}
+              <K.icon size={14} className="muted" />
+              <span className="ellipsis mono small grow" title={c.path}>{c.path}</span>
+              {!c.binary && <><span className="tiny" style={{ color: 'var(--primary)' }}>+{c.added}</span><span className="tiny" style={{ color: 'var(--danger)' }}>−{c.removed}</span></>}
+              <span className={`badge ${K.cls}`}>{K.label}</span>
+            </button>
+            {isOpen && <>
+              {c.binary ? <div className="tiny muted change-action">Confronto testuale non disponibile · {timeAgo(c.updated)}</div>
+                : c.diff ? <Diff text={c.diff} />
+                  : <div className="tiny muted change-action">Nessuna differenza riga per riga.</div>}
+              <div className="change-action">
+                {c.undo ? <button className="btn sm" disabled={running} onClick={() => { setError(''); setPicked(c) }}>
+                  <Undo2 size={14} /> Annulla ultima modifica
+                </button> : <span className="tiny muted">Ripristino non disponibile per questa versione.</span>}
+              </div>
+            </>}
+          </div>
+        )
+      })}
+      {picked && <Modal title="Annulla ultima modifica" width={720} onClose={() => { if (!busy) setPicked(null) }}
+        footer={<><button className="btn" disabled={busy} onClick={() => setPicked(null)}>Annulla</button>
+          <button className="btn primary" disabled={busy || running} onClick={restore}>
+            {busy ? 'Ripristino…' : picked.undo.kind === 'added' ? 'Rimuovi file creato' : 'Ripristina file'}
+          </button></>}>
+        <div className="small mono ellipsis" title={picked.path}>{picked.path}</div>
+        <div className="small muted">
+          {picked.undo.kind === 'added'
+            ? 'Verrà rimosso il file creato durante il turno.'
+            : 'Verrà ripristinata la versione del file prima dell’ultima modifica registrata.'}
+        </div>
+        {picked.undo.diff && <div className="col"><div className="small muted">Ultima modifica registrata</div><Diff text={picked.undo.diff} /></div>}
+        {error && <div className="small" role="alert">{error}</div>}
+      </Modal>}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ pannello */
+function SourcesView({ chatId, sources, filtered, onShowAll, onDocument }) {
+  const { nav } = useApp()
+  const [recall, setRecall] = useState(null)
+  const memories = sources.filter((source) => source.kind === 'memory').map((source) => source.ref).join(',')
+  useEffect(() => {
+    if (!chatId || !memories) return
+    let active = true
+    api.get(`/api/chats/${encodeURIComponent(chatId)}/memory-sources`)
+      .then((data) => { if (active) setRecall(data) })
+      .catch(() => { if (active) setRecall({}) })
+    return () => { active = false }
+  }, [chatId, memories])
+  const openMemory = (detail) => {
+    const scope = detail.project_id ? `/${encodeURIComponent(detail.project_id)}` : ''
+    nav(`/memory${scope}?ricordo=${encodeURIComponent(detail.id)}`)
+  }
+  if (!sources.length) return <div className="act-empty"><BookOpen size={25} /><div>Nessuna fonte raccolta.</div></div>
+  return (
+    <div className="act-sources">
+      {filtered && <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
+        <span className="tiny muted">Fonti di questa risposta</span>
+        <button className="btn sm ghost" onClick={onShowAll}>Tutta la chat</button>
+      </div>}
+      {sources.map((item) => {
+        if (item.kind === 'memory') {
+          const detail = recall?.[item.ref]
+          return <div className="act-source" key={item.ref}>
+            <div className="row tiny muted"><MemoryStick size={13} /> <span className="grow">
+              {item.via === 'search' ? 'Ricordo trovato dallo strumento' : 'Ricordo passato al modello'}
+            </span>
+              {detail?.id && <span className="badge outline">{detail.project_name || (detail.project_id ? 'Progetto' : 'Globale')}</span>}
+            </div>
+            <div className="small act-source-preview" style={{ marginTop: 6 }}>
+              {detail?.status === 'available' ? detail.snippet : detail?.status === 'updated' ? 'Ricordo modificato.'
+                : recall ? 'Ricordo non disponibile in questa chat.' : 'Caricamento…'}
+            </div>
+            {detail?.id && <button className="btn sm ghost" onClick={() => openMemory(detail)} style={{ marginTop: 4 }}>
+              Apri in Memoria
+            </button>}
+          </div>
+        }
+        if (['document', 'file', 'reference'].includes(item.kind)) {
+          const label = { file: 'File della chat', document: 'Documento', reference: 'Riferimento dall’archivio' }[item.kind]
+          return <div className="act-source" key={item.ref}>
+            <div className="row tiny muted"><BookOpen size={12} /> <span className="grow">{label}</span>
+              <span className="badge outline">{sourceLocation(item)}</span>
+            </div>
+            <button type="button" className="act-source-link act-source-button" onClick={() => onDocument(item)}>
+              <span>{item.title}</span><FileText size={13} />
+            </button>
+            <div className="tiny muted act-source-preview">{item.snippet}</div>
+          </div>
+        }
+        return <div className="act-source" key={item.url}>
+          <div className="row tiny muted"><Globe size={12} /> <span className="grow ellipsis">{item.host}</span>
+            <span className={`badge ${item.kind === 'read' ? 'green' : ''}`}>{item.kind === 'read' ? 'Pagina letta' : 'Risultato'}</span>
+          </div>
+          <a className="act-source-link" href={item.url} target="_blank" rel="noopener noreferrer" title={item.url}>
+            <span>{item.title}</span><ExternalLink size={13} />
+          </a>
+          {item.snippet && <div className="tiny muted act-source-preview">{item.snippet}</div>}
+        </div>
+      })}
+    </div>
+  )
+}
+
+export function DocumentSourceDialog({ source, chatId, onClose, onOpenFile }) {
+  return <Modal title={source.title} onClose={onClose} className="modal-fixed-actions" width={690}
+    footer={<>
+      {source.asset_id && <a className="btn" target="_blank" rel="noopener noreferrer"
+        href={archiveAssetUrl(chatId, source.asset_id, source.page)}>
+        <ExternalLink size={14} /> {source.page ? 'Apri l’allegato alla pagina' : 'Apri allegato dell’archivio'}
+      </a>}
+      {source.has_original && <a className="btn" target="_blank" rel="noopener noreferrer"
+        href={originalDocumentUrl(source.doc_id, { chatId, page: source.page, startMs: source.start_ms, endMs: source.end_ms })}>
+        <ExternalLink size={14} /> {source.page ? 'Apri alla pagina' : source.start_ms == null ? 'Apri originale' : 'Apri al punto'}
+      </a>}
+      {source.kind === 'file' && source.page && source.sha256 && <button className="btn" onClick={() => onOpenFile({
+        path: source.path, name: source.title, page: source.page, sha256: source.sha256,
+      })}>
+        <FileText size={14} /> Apri pagina del PDF
+      </button>}
+      <button className="btn primary" onClick={onClose}>Chiudi</button>
+    </>}>
+    <div><span className="badge outline">{sourceLocation(source)}</span></div>
+    {source.media_type && source.has_original
+      ? <DocumentMedia source={source} chatId={chatId} />
+      : source.snippet && <div className="document-excerpt">{source.snippet}</div>}
+  </Modal>
+}
+
+export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab, onClose, sources, filtered, onShowAll, onDocument }) {
+  const [changes, setChanges] = useState(null)
+  const [restoreTick, setRestoreTick] = useState(0)
+  const revision = tick + restoreTick
+  useEffect(() => {
+    let active = true
+    if (chatId) api.get(`/api/chats/${chatId}/changes`).then((value) => { if (active) setChanges(value) }).catch(() => { if (active) setChanges([]) })
+    else setChanges([])
+    return () => { active = false }
+  }, [chatId, revision])
+  const changedPaths = useMemo(() => new Set((changes || []).filter((c) => c.kind !== 'deleted').map((c) => c.path)), [changes])
+  const tabs = [
+    { id: 'plan', label: 'Avanzamento', n: plan?.length ? `${plan.filter((p) => p.status === 'completed').length}/${plan.length}` : '' },
+    { id: 'files', label: 'File' },
+    { id: 'changes', label: 'Modifiche', n: changes?.length || '' },
+    { id: 'sources', label: 'Fonti', n: sources.length || '' },
+  ]
+  return (
+    <div className="side-panel activity">
+      <div className="sp-head">
+        <div className="act-tabs grow">
+          {tabs.map((t) => <button key={t.id} className={tab === t.id ? 'on' : ''} onClick={() => setTab(t.id)}>
+            {t.label}{t.n ? <span className="act-n">{t.n}</span> : null}</button>)}
+        </div>
+        <button className="icon-btn sm" onClick={onClose}><X size={15} /></button>
+      </div>
+      <div className="act-body">
+        {tab === 'plan' && <PlanView plan={plan} running={running} />}
+        {tab === 'files' && <FilesView chatId={chatId} tick={revision} changedPaths={changedPaths} />}
+        {tab === 'changes' && <ChangesView chatId={chatId} changes={chatId ? changes : []} running={running}
+          onRestored={() => setRestoreTick((n) => n + 1)} />}
+        {tab === 'sources' && <SourcesView chatId={chatId} sources={sources} filtered={filtered} onShowAll={onShowAll} onDocument={onDocument} />}
+      </div>
+    </div>
+  )
+}

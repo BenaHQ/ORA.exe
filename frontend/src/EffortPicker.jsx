@@ -1,0 +1,64 @@
+import { useState } from 'react'
+import { Brain, Check, ChevronDown } from 'lucide-react'
+import { useApp } from './store'
+import { Popover } from './ui'
+import { cliChoice, cliEffortItems, cliProvider, effortLabel, localEffort, localEffortItems } from './effort'
+import { localSelection, localValue } from './localModels'
+
+const QWEN4_STRATA_REASONING = { efforts: ['low', 'high', 'xhigh'], default: 'high', can_off: true }
+
+/** Chip del composer per scegliere quanto ragiona il modello (locale o cloud). */
+export default function EffortPicker() {
+  const { options, setOptions, engine, models, strataModels, providers } = useApp()
+  const [open, setOpen] = useState(false)
+  const provider = cliProvider(options, providers)
+
+  let items, value, pick, title, source
+  if (provider) {
+    const choice = cliChoice(options, provider)
+    if (!choice.entry?.efforts?.length) return null
+    items = cliEffortItems(choice.entry)
+    value = choice.effort
+    title = `${provider.name} · ${choice.entry.label}`
+    pick = (effort) => setOptions((o) => ({
+      ...o, cli: { ...(o.cli || {}), [provider.id]: { ...((o.cli || {})[provider.id] || {}), model: choice.model, effort } },
+    }))
+  } else {
+    if (options.model?.startsWith('api:')) return null
+    const selection = localSelection(options.model)
+    if (!selection && engine.status === 'idle') return null
+    const engineId = selection?.engine || engine.engine
+    const modelId = selection?.modelId || engine.model_id
+    const model = (engineId === 'strata' ? strataModels.find((m) => m.id === modelId) : null)
+      ?? models.find((m) => m.id === modelId)
+    const current = !selection || localValue(engine.engine, engine.model_id) === options.model
+    const family = model?.family ?? (current ? engine.catalog?.[0] : null)
+    const strataCaps = engineId === 'strata' && family === 'qwen4-35b-a3b' ? QWEN4_STRATA_REASONING : null
+    const caps = strataCaps ?? (current ? engine.reasoning : null) ?? model?.meta?.reasoning ?? null
+    items = localEffortItems(caps)
+    const cur = localEffort(options)
+    // un livello scelto per un altro modello e non accettato da questo vale come "predefinito"
+    value = items.some((i) => i.value === cur) ? cur : ''
+    title = model?.name || (current ? engine.model_name : null) || 'Modello locale'
+    source = strataCaps ? 'Livelli supportati da Strata per questo modello.' : 'Livelli letti dal chat template del modello.'
+    pick = (effort) => setOptions({ effort, thinking: effort !== 'off' })
+  }
+
+  return (
+    <div style={{ position: 'relative' }}>
+      <button className={`chip ${value !== 'off' ? 'on' : ''}`} title="Livello di ragionamento" onClick={() => setOpen(!open)}>
+        <Brain size={14} /> {value === '' ? 'Ragionamento' : effortLabel(value)} <ChevronDown size={12} />
+      </button>
+      <Popover open={open} onClose={() => setOpen(false)} style={{ bottom: 40, left: 0, width: 240, padding: 6 }}>
+        <div className="menu-head ellipsis" title={title}>Ragionamento · {title}</div>
+        {items.map((i) => (
+          <div key={i.value} className="menu-item" style={{ cursor: 'pointer' }} onClick={() => { pick(i.value); setOpen(false) }}>
+            <span className="grow">{i.label}{i.hint && <span className="faint"> · {i.hint}</span>}</span>
+            {i.value === value && <Check size={14} className="muted" />}
+          </div>
+        ))}
+        {source && <div className="tiny faint" style={{ padding: '6px 10px 4px' }}>{source}</div>}
+      </Popover>
+    </div>
+  )
+}

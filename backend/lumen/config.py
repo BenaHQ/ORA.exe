@@ -1,0 +1,122 @@
+"""Percorsi, impostazioni persistenti e rilevamento dei binari degli engine."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import threading
+from pathlib import Path
+from typing import Any
+
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+WINDOWS_POWERSHELL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = Path(os.environ.get("LUMEN_DATA", ROOT / "data")).resolve()
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+for sub in ("models", "skills", "workspace", "uploads", "browser", "logs"):
+    (DATA_DIR / sub).mkdir(exist_ok=True)
+
+SETTINGS_PATH = DATA_DIR / "settings.json"
+HOME = Path.home()
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "app_port": 8890,
+    "model_dirs": [
+        str(HOME / ".cache" / "huggingface" / "hub"),
+        str(DATA_DIR / "models"),
+    ],
+    "engines": {
+        "llamacpp": {"binary": "", "port": 8091},
+        "strata": {"binary": "", "port": 8092},
+    },
+    "permissions": {"mode": "ask", "tools": {}},
+    "cli": {"codex_approvals_in_chat": False},
+    "search": {"provider": "ddgs", "max_results": 6, "region": "it-it", "brave_key_env": "BRAVE_SEARCH_API_KEY"},
+    "chat": {
+        "system_prompt": "",
+        "compaction_threshold": 0.75,
+        "max_tool_rounds": 12,
+    },
+    "theme": "dark",
+}
+
+_lock = threading.Lock()
+
+
+def _merge(base: dict, extra: dict) -> dict:
+    out = dict(base)
+    for k, v in extra.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def _read_settings() -> dict[str, Any]:
+    try:
+        saved = json.loads(SETTINGS_PATH.read_text("utf-8"))
+        return _merge(DEFAULT_SETTINGS, saved)
+    except (OSError, ValueError, AttributeError):
+        return json.loads(json.dumps(DEFAULT_SETTINGS))
+
+
+def load_settings() -> dict[str, Any]:
+    with _lock:
+        return _read_settings()
+
+
+def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    with _lock:
+        merged = _merge(_read_settings(), patch)
+        staged = SETTINGS_PATH.with_suffix(".tmp")
+        staged.write_text(json.dumps(merged, indent=2, ensure_ascii=False), "utf-8")
+        staged.replace(SETTINGS_PATH)
+    return merged
+
+
+def find_llama_server() -> str | None:
+    configured = load_settings()["engines"]["llamacpp"].get("binary")
+    candidates = [
+        configured,
+        str(HOME / ".unsloth" / "llama.cpp" / "build" / "bin" / "Release" / "llama-server.exe"),
+        str(HOME / ".unsloth" / "llama.cpp" / "build" / "bin" / "llama-server"),
+        shutil.which("llama-server"),
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return str(Path(c))
+    return None
+
+
+def find_strata() -> str | None:
+    configured = load_settings()["engines"]["strata"].get("binary")
+    local = Path(os.environ.get("LOCALAPPDATA", HOME / "AppData" / "Local"))
+    candidates = [
+        configured,
+        shutil.which("strata"),
+        str(local / "Strata" / "terminal" / "current" / "bin" / "strata.cmd"),
+        str(HOME / "AppData" / "Local" / "Strata" / "terminal" / "current" / "bin" / "strata.cmd"),
+        str(local / "Strata" / "install" / "strata.exe"),
+        str(local / "Strata" / "terminal" / "strata.exe"),
+        str(local / "Strata" / "bin" / "strata.exe"),
+        str(HOME / ".strata" / "bin" / "strata"),
+        str(HOME / ".local" / "bin" / "strata"),
+    ]
+    for c in candidates:
+        if c and Path(c).is_file():
+            return str(Path(c))
+    return None
+
+
+def find_audio_server() -> str | None:
+    installed = HOME / ".unsloth" / "audio.cpp" / ("audiocpp_server.exe" if os.name == "nt" else "audiocpp_server")
+    return str(installed) if installed.is_file() else shutil.which("audiocpp_server")
+
+
+def find_image_cli() -> str | None:
+    root = HOME / ".unsloth" / "stable-diffusion.cpp"
+    name = "sd-cli.exe" if os.name == "nt" else "sd-cli"
+    local = sorted(root.rglob(name), key=lambda path: path.stat().st_mtime, reverse=True)
+    return str(local[0]) if local else shutil.which("sd-cli")

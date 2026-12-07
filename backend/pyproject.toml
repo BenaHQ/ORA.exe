@@ -1,0 +1,22 @@
+[project]
+name = "lumen"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "ddgs>=9.16.1",
+    "fastapi>=0.165.0",
+    "httpx>=0.29.0",
+    "httpx2>=2.10.0",
+    "mcp>=2.3.0",
+    "pillow>=13.0.0",
+    "playwright>=1.65.3",
+    "psutil>=7.2.2",
+    "pydantic>=2.14.4",
+    "pypdf>=7.2.0",
+    "pystray>=0.19.5",
+    "python-docx>=1.2.0",
+    "pyyaml>=6.0.4",
+    "sse-starlette>=3.7.1",
+    "trafilatura>=2.4.0",
+    "uvicorn[standard]>=0.55.0",
+]

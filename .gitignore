@@ -1,0 +1,18 @@
+# Dati utente: database, impostazioni, modelli, download, profilo browser
+/data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Frontend
+node_modules/
+frontend/dist/
+
+# Varie
+*.log
+.env
+.env.*
+.claude/settings.local.json
