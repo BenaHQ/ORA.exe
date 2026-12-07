@@ -27,6 +27,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Stato Git, diff, commit, cronologia | ✅ | Attività → Git |
 | Annulla modifiche per file | ✅ | Attività → Git |
 | Code review dal modello | ✅ | Attività → Git, `/revisione` |
+| Revisione automatica delle modifiche | ✅ | Attività → Git → Revisione del modello → Automatica (modello locale, dopo ogni risposta che modifica file) |
 | Terminale integrato | ✅ | Ctrl+J, `/terminale` |
 | Apri in editor e terminale esterni | ✅ | Apri in |
 | Comandi / | ✅ | Composer |
@@ -52,4 +53,5 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 
 ## Lacune rimaste
 
-1. **Revisione automatica in cloud** (Codex): la revisione la fa il modello scelto in chat, su richiesta.
+1. **Esecuzione in cloud** (Codex): le attività girano su questo PC, nei worktree locali, non su macchine remote.
+2. **Revisione delle pull request su GitHub** (Codex commenta direttamente le PR): la revisione automatica di Lumen lavora sulle modifiche locali.

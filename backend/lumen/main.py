@@ -26,7 +26,7 @@ from sse_starlette.sse import AppStatus, EventSourceResponse
 from . import chat as chatmod
 from . import chat_archive, chat_package
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import dataset_gen, finetune, git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal, worktrees
+from . import auto_review, dataset_gen, finetune, git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal, worktrees
 from .browser import browser
 from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
 from . import engine_updates, strata
@@ -1054,6 +1054,21 @@ async def chat_git_diff(cid: str, path: str):
 @app.get("/api/chats/{cid}/git/review")
 async def chat_git_review(cid: str):
     return await _git_call(git_panel.review_diff, _chat_root(cid))
+
+
+@app.get("/api/chats/{cid}/review")
+async def chat_review_state(cid: str):
+    return auto_review.get(cid)
+
+
+@app.post("/api/chats/{cid}/review")
+async def chat_review_run(cid: str):
+    return await auto_review.run_now(cid, _chat_root(cid))
+
+
+@app.put("/api/chats/{cid}/review")
+async def chat_review_settings(cid: str, body: dict = Body(...)):
+    return auto_review.set_auto(cid, bool(body.get("auto")))
 
 
 @app.post("/api/chats/{cid}/git/init")

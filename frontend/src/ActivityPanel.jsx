@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 import { api, fmtBytes, timeAgo } from './api'
 import Markdown from './Markdown'
-import { Modal } from './ui'
+import { Modal, Switch } from './ui'
 import { useApp } from './store'
 import { archiveAssetUrl, originalDocumentUrl, sourceLocation } from './chatSources'
 import DocumentMedia from './DocumentMedia'
@@ -229,6 +229,66 @@ function WorktreeBar({ chatId, running, onChanged }) {
   )
 }
 
+const SEVERITY = { alta: 'red', media: 'yellow', bassa: 'blue' }
+
+/** Revisione del modello locale sulle modifiche non registrate; le segnalazioni diventano commenti sul diff. */
+function ReviewCard({ chatId, tick, running }) {
+  const { toast } = useApp()
+  const comments = useContext(DiffComments)
+  const [state, setState] = useState(null)
+  const [open, setOpen] = useState(true)
+  const load = useCallback(() => { api.get(`/api/chats/${chatId}/review`).then(setState).catch(() => setState(null)) }, [chatId])
+  useEffect(() => { load() }, [load, tick])
+  useEffect(() => {
+    if (!state?.running) return undefined
+    const t = setInterval(load, 3000)
+    return () => clearInterval(t)
+  }, [state?.running, load])
+  if (!state) return null
+  const busy = state.running
+  const findings = state.status === 'done' ? state.findings || [] : []
+  const comment = (f) => comments?.add({ path: f.path, line: f.line, side: 'new', code: '', text: `[${f.severity}] ${f.text}` })
+  return (
+    <div className="review-card">
+      <div className="row" style={{ gap: 8 }}>
+        <SearchCheck size={14} className="muted" />
+        <b className="small grow">Revisione del modello</b>
+        <label className="row tiny muted" style={{ gap: 6 }} title="Dopo ogni risposta che modifica file, il modello locale rivede il diff">
+          Automatica <Switch on={state.auto} onChange={async (auto) => setState(await api.put(`/api/chats/${chatId}/review`, { auto }))} /></label>
+        <button className="btn sm ghost" disabled={busy || running} title="Rivedi ora le modifiche non registrate" onClick={async () => {
+          setState({ ...state, running: true })
+          try { const res = await api.post(`/api/chats/${chatId}/review`); setState(res); if (res.status === 'error') toast(res.error, 'error') }
+          catch (e) { toast(e.message, 'error'); load() }
+        }}><RefreshCw size={13} className={busy ? 'spin' : ''} /> {busy ? 'In corso…' : 'Rivedi'}</button>
+      </div>
+      {state.status === 'error' && !busy && <div className="tiny" style={{ color: 'var(--danger)' }}>{state.error}</div>}
+      {state.status === 'done' && !busy && <>
+        <button type="button" className="review-summary tiny" onClick={() => setOpen(!open)} aria-expanded={open}>
+          {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
+          <span className="grow">{findings.length ? (findings.length === 1 ? "1 segnalazione" : `${findings.length} segnalazioni`) : 'Nessun problema trovato'} · {state.model} · {timeAgo(state.finished)}</span>
+        </button>
+        {open && <>
+          {state.summary && <div className="small muted">{state.summary}</div>}
+          {findings.map((f, i) => (
+            <div key={i} className="review-finding">
+              <span className={`badge ${SEVERITY[f.severity] || ''}`}>{f.severity}</span>
+              <div className="grow col" style={{ gap: 2 }}>
+                <span className="mono tiny muted">{f.path}:{f.line}</span>
+                <span className="small">{f.text}</span>
+              </div>
+              {comments && <button className="icon-btn sm" title="Aggiungi ai commenti da inviare al modello" aria-label="Aggiungi ai commenti"
+                onClick={() => { comment(f); toast('Aggiunto ai commenti') }}><MessageSquarePlus size={13} /></button>}
+            </div>
+          ))}
+          {findings.length > 1 && comments && <button className="btn sm ghost" style={{ alignSelf: 'flex-start' }}
+            onClick={() => { findings.forEach(comment); toast(`${findings.length} segnalazioni aggiunte ai commenti`) }}>
+            <MessageSquarePlus size={13} /> Aggiungi tutte ai commenti</button>}
+        </>}
+      </>}
+    </div>
+  )
+}
+
 /** Pull request del ramo: creata direttamente con GitHub CLI o un token, altrimenti la pagina web già compilata. */
 function PullRequestDialog({ chatId, info, onClose }) {
   const { toast } = useApp()
@@ -357,6 +417,7 @@ function GitView({ chatId, tick, running, onReview }) {
           }}><GitPullRequest size={13} /> Pull request</button>}
         {pr && <PullRequestDialog chatId={chatId} info={pr} onClose={() => setPr(null)} />}
       </div>}
+      {files.length > 0 && <ReviewCard chatId={chatId} tick={tick} running={running} />}
       {files.length === 0 ? <div className="tiny muted git-clean"><Check size={13} /> Nessuna modifica da registrare.</div> : <>
         {files.map((f) => {
           const K = GIT_KIND[f.status] || GIT_KIND.modified
@@ -441,7 +502,8 @@ export function diffCommentsPrompt(items) {
     parts.push(`\n### ${path}`)
     for (const c of list.sort((a, b) => a.line - b.line)) {
       const where = c.side === 'old' ? `riga ${c.line} della versione precedente` : `riga ${c.line}`
-      parts.push(`- ${where}: \`${c.code.trim().slice(0, 160)}\`\n  ${c.text.replace(/\n/g, '\n  ')}`)
+      const code = c.code.trim() ? `: \`${c.code.trim().slice(0, 160)}\`` : ''
+      parts.push(`- ${where}${code}\n  ${c.text.replace(/\n/g, '\n  ')}`)
     }
   }
   return parts.join('\n')

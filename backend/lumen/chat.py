@@ -730,6 +730,9 @@ async def run_turn(chat_id: str, content: str, images: list[str], opts: dict,
                                             isolated=run.isolated_workspace)
                 if n:
                     yield {"type": "files_changed", "count": n}
+                    from . import auto_review  # revisione automatica, se attiva per la chat
+                    if auto_review.schedule(chat_id, root):
+                        yield {"type": "review_started"}
             except Exception:  # noqa: BLE001
                 pass
     except Exception as e:  # noqa: BLE001

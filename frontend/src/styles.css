@@ -892,3 +892,9 @@ button.att-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .ds-editor textarea { width: 100%; resize: vertical; }
 .ds-msg select.input { width: auto; min-width: 130px; }
 .ds-gen { padding: 12px; margin-bottom: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card-2); }
+
+/* Revisione del modello nella scheda Git */
+.review-card { display: flex; flex-direction: column; gap: 8px; margin: 8px 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card); }
+.review-summary { display: flex; align-items: center; gap: 6px; border: 0; background: transparent; color: var(--muted); padding: 0; cursor: pointer; text-align: left; }
+.review-finding { display: flex; align-items: flex-start; gap: 8px; padding: 6px 0; border-top: 1px solid var(--border); }
+.review-finding .badge { flex-shrink: 0; margin-top: 2px; }
