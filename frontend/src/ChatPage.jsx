@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  BookOpen, Check, ChevronDown, ChevronRight, CircleAlert, Copy, FileCode, GitBranch, Globe, LoaderCircle,
+  BookOpen, CalendarClock, Check, ChevronDown, ChevronRight, CircleAlert, Copy, FileCode, GitBranch, Globe, LoaderCircle,
   MemoryStick, Minimize2, Monitor, PanelRight, Pencil, Plug, RefreshCw, Shield, ShieldCheck, Sparkles, Wrench, X,
   Lightbulb, Code, Search, ArrowLeft, ArrowRight, FileText, History, Image as ImageIcon, Link2, ListChecks, Trash2,
 } from 'lucide-react'
@@ -698,6 +698,13 @@ export default function ChatPage({ chatId, projectId, jump }) {
         {restricted && <div className="branch-origin row tiny muted"><Shield size={14} /> Permessi cartella attivi</div>}
         {options.planning === true && <div className="branch-origin row tiny muted">
           <ListChecks size={14} /> Modalità Piano · Strumenti di consultazione
+        </div>}
+        {chat?.meta?.scheduled_task && <div className="branch-origin row tiny muted">
+          <CalendarClock size={14} />
+          <button className="btn sm ghost ellipsis" onClick={() => nav('/schedules')} title="Apri le attività pianificate">
+            Attività pianificata · {chat.meta.scheduled_task.name}
+            {chat.meta.scheduled_task.trigger === 'missed' ? ' · esecuzione recuperata' : chat.meta.scheduled_task.trigger === 'manual' ? ' · avvio manuale' : ''}
+          </button>
         </div>}
         {origin && <div className="branch-origin row tiny muted">
           <GitBranch size={14} />

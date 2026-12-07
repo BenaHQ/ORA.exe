@@ -1,0 +1,160 @@
+"""Stato Git della cartella di lavoro di una chat: file modificati, diff, cronologia e commit (azioni dell’utente)."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+from .config import CREATE_NO_WINDOW, DATA_DIR
+
+TIMEOUT = 20
+MAX_FILES = 500
+MAX_DIFF = 200_000
+FALLBACK_NAME = "Lumen Studio"
+FALLBACK_EMAIL = "lumen@localhost"
+STATUS = {"M": "modified", "A": "added", "D": "deleted", "R": "renamed", "C": "copied", "U": "conflict", "?": "untracked", "T": "modified"}
+
+
+class GitError(RuntimeError):
+    pass
+
+
+def _env(root: Path) -> dict:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+    try:
+        # Le cartelle delle chat stanno dentro i dati di Lumen: non devono risalire a un repository esterno.
+        root.resolve().relative_to(DATA_DIR)
+        env["GIT_CEILING_DIRECTORIES"] = str(root.resolve().parent)
+    except ValueError:
+        pass
+    return env
+
+
+def _git(root: Path, *args: str, check: bool = True, config: tuple[str, ...] = ()) -> str:
+    binary = shutil.which("git")
+    if not binary:
+        raise GitError("Git non è installato. Installalo da git-scm.com oppure con: winget install Git.Git")
+    command = [binary, *(item for pair in config for item in ("-c", pair)), "-C", str(root), *args]
+    try:
+        done = subprocess.run(command, capture_output=True, timeout=TIMEOUT, env=_env(root),
+                              creationflags=CREATE_NO_WINDOW, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as e:
+        raise GitError("Git non ha risposto in tempo.") from e
+    out = done.stdout.decode("utf-8", "replace")
+    if check and done.returncode != 0:
+        message = done.stderr.decode("utf-8", "replace").strip() or out.strip()
+        raise GitError(message.splitlines()[-1] if message else f"git {args[0]} non riuscito")
+    return out
+
+
+def _repo(root: Path) -> tuple[Path, str] | None:
+    if not root.is_dir():
+        return None
+    top = _git(root, "rev-parse", "--show-toplevel", check=False).strip()
+    if not top:
+        return None
+    prefix = _git(root, "rev-parse", "--show-prefix", check=False).strip()
+    return Path(top), prefix
+
+
+def status(root: Path) -> dict:
+    if not shutil.which("git"):
+        return {"available": False, "repo": False}
+    found = _repo(root)
+    if not found:
+        return {"available": True, "repo": False, "root": str(root)}
+    top, prefix = found
+    branch = _git(root, "symbolic-ref", "--short", "-q", "HEAD", check=False).strip() or "HEAD staccato"
+    has_head = bool(_git(root, "rev-parse", "-q", "--verify", "HEAD", check=False).strip())
+    raw = _git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", ".")
+    files, entries, skip = [], raw.split("\0"), False
+    for entry in entries:
+        if skip:
+            skip = False
+            continue
+        if len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:]
+        if code[0] in "RC":
+            skip = True  # il percorso di origine segue nel formato -z
+        if prefix and not path.startswith(prefix):
+            continue
+        kind = STATUS.get(code[0] if code[0] not in " ?" else code[1], "modified")
+        files.append({"path": path[len(prefix):], "status": kind, "staged": code[0] not in " ?"})
+    ahead = behind = 0
+    upstream = _git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False).strip()
+    if upstream and has_head:
+        counts = _git(root, "rev-list", "--left-right", "--count", "HEAD...@{u}", check=False).split()
+        if len(counts) == 2:
+            ahead, behind = int(counts[0]), int(counts[1])
+    commits = []
+    if has_head:
+        log = _git(root, "log", "-n", "12", "--pretty=format:%h%x1f%s%x1f%an%x1f%ct", "--", ".", check=False)
+        for line in log.splitlines():
+            parts = line.split("\x1f")
+            if len(parts) == 4:
+                commits.append({"hash": parts[0], "subject": parts[1], "author": parts[2], "time": int(parts[3])})
+    return {
+        "available": True, "repo": True, "root": str(root), "toplevel": str(top), "prefix": prefix,
+        "branch": branch, "upstream": upstream or None, "ahead": ahead, "behind": behind,
+        "files": files[:MAX_FILES], "truncated": len(files) > MAX_FILES, "commits": commits,
+    }
+
+
+def _inside(root: Path, path: str) -> Path:
+    target = (root / path).resolve()
+    try:
+        target.relative_to(root.resolve())
+    except ValueError as e:
+        raise GitError("Percorso fuori dalla cartella di lavoro.") from e
+    return target
+
+
+def diff(root: Path, path: str) -> dict:
+    if not _repo(root):
+        raise GitError("La cartella non è un repository Git.")
+    target = _inside(root, path)
+    tracked = bool(_git(root, "ls-files", "--", path, check=False).strip())
+    if not tracked:
+        if not target.is_file():
+            return {"path": path, "diff": "", "binary": False}
+        data = target.read_bytes()[:MAX_DIFF]
+        if b"\0" in data[:8000]:
+            return {"path": path, "diff": "", "binary": True}
+        lines = data.decode("utf-8", "replace").splitlines()
+        text = f"@@ -0,0 +1,{len(lines)} @@ nuovo file\n" + "\n".join("+" + line for line in lines)
+        return {"path": path, "diff": text, "binary": False}
+    has_head = bool(_git(root, "rev-parse", "-q", "--verify", "HEAD", check=False).strip())
+    text = _git(root, "diff", "--no-color", "--no-ext-diff", *(["HEAD"] if has_head else ["--cached"]), "--", path)
+    binary = "Binary files" in text[:400] and "@@" not in text
+    body = "\n".join(line for line in text.splitlines() if not line.startswith(("diff --git", "index ", "--- ", "+++ ")))
+    return {"path": path, "diff": body[:MAX_DIFF], "binary": binary, "truncated": len(body) > MAX_DIFF}
+
+
+def init(root: Path) -> dict:
+    root.mkdir(parents=True, exist_ok=True)
+    if _repo(root):
+        raise GitError("La cartella è già un repository Git.")
+    _git(root, "init", "-b", "main")
+    return status(root)
+
+
+def commit(root: Path, message: str, paths: list[str] | None = None) -> dict:
+    message = message.strip()
+    if not message:
+        raise GitError("Scrivi un messaggio di commit.")
+    if not _repo(root):
+        raise GitError("La cartella non è un repository Git.")
+    selected = [str(_inside(root, p).relative_to(root.resolve())) for p in paths] if paths else ["."]
+    _git(root, "add", "-A", "--", *selected)
+    config: tuple[str, ...] = ()
+    if not _git(root, "config", "user.name", check=False).strip():
+        config += (f"user.name={FALLBACK_NAME}",)
+    if not _git(root, "config", "user.email", check=False).strip():
+        config += (f"user.email={FALLBACK_EMAIL}",)
+    staged = _git(root, "diff", "--cached", "--name-only", "--", *selected).strip()
+    if not staged:
+        raise GitError("Non ci sono modifiche da registrare.")
+    _git(root, "commit", "-q", "-m", message, "--", *selected, config=config)
+    return status(root)

@@ -26,7 +26,7 @@ from sse_starlette.sse import AppStatus, EventSourceResponse
 from . import chat as chatmod
 from . import chat_archive, chat_package
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import model_comparison, project_instructions, semantic_index
+from . import git_panel, model_comparison, project_instructions, schedules, semantic_index
 from .browser import browser
 from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
 from . import engine_updates, strata
@@ -48,9 +48,11 @@ async def lifespan(app: FastAPI):
     mcp_start = asyncio.create_task(mcp_manager.reload())
     indexing_stop = threading.Event()
     indexing = asyncio.create_task(asyncio.to_thread(semantic_index.run, indexing_stop))
+    scheduler = asyncio.create_task(schedules.loop())
     try:
         yield
     finally:
+        scheduler.cancel()
         indexing_stop.set()
         semantic_index.wake.set()
         await turns.shutdown()
@@ -660,10 +662,49 @@ async def delete_project(pid: str):
     c = db.conn()
     with c:
         c.execute("UPDATE chats SET project_id=NULL WHERE project_id=?", (pid,))
+        c.execute("UPDATE scheduled_tasks SET project_id=NULL WHERE project_id=?", (pid,))
         c.execute("DELETE FROM projects WHERE id=?", (pid,))
     for d in db.rows("SELECT id FROM documents WHERE project_id=?", (pid,)):
         rag.delete(d["id"])
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- attività pianificate
+def _schedule_call(fn, *args):
+    try:
+        return fn(*args)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except chatmod.BusyChat as e:
+        raise HTTPException(409, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/schedules")
+async def list_schedules():
+    return schedules.list_tasks()
+
+
+@app.post("/api/schedules", status_code=201)
+async def create_schedule(body: schedules.TaskIn):
+    return _schedule_call(schedules.create, body)
+
+
+@app.put("/api/schedules/{task_id}")
+async def update_schedule(task_id: str, body: schedules.TaskPatch):
+    return _schedule_call(schedules.update, task_id, body)
+
+
+@app.delete("/api/schedules/{task_id}")
+async def delete_schedule(task_id: str):
+    _schedule_call(schedules.delete, task_id)
+    return {"ok": True}
+
+
+@app.post("/api/schedules/{task_id}/run", status_code=202)
+async def run_schedule(task_id: str):
+    return _schedule_call(schedules.fire, task_id, "manual")
 
 
 # ---------------------------------------------------------------- chat
@@ -926,6 +967,42 @@ async def chat_workspace(cid: str, assistant: bool = False):
     ctx = _chat_workspace(cid)
     accept = ctx.visible if assistant and ctx.folder_policy else None
     return {"root": str(ctx.root), "files": await asyncio.to_thread(workspace.listing, ctx.root, accept=accept)}
+
+
+async def _git_call(fn, *args):
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except git_panel.GitError as e:
+        raise HTTPException(400, str(e)) from e
+    except OSError as e:
+        raise HTTPException(400, f"Operazione Git non riuscita: {e}") from e
+
+
+@app.get("/api/chats/{cid}/git")
+async def chat_git_status(cid: str):
+    return JSONResponse(await _git_call(git_panel.status, _chat_root(cid)), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/chats/{cid}/git/diff")
+async def chat_git_diff(cid: str, path: str):
+    return await _git_call(git_panel.diff, _chat_root(cid), path)
+
+
+@app.post("/api/chats/{cid}/git/init")
+async def chat_git_init(cid: str):
+    if chatmod.busy(cid):
+        raise HTTPException(409, "Attendi la fine del turno in corso.")
+    return await _git_call(git_panel.init, _chat_root(cid))
+
+
+@app.post("/api/chats/{cid}/git/commit")
+async def chat_git_commit(cid: str, body: dict = Body(...)):
+    if chatmod.busy(cid):
+        raise HTTPException(409, "Attendi la fine del turno in corso prima di registrare le modifiche.")
+    paths = body.get("paths")
+    if paths is not None and (not isinstance(paths, list) or not all(isinstance(p, str) for p in paths)):
+        raise HTTPException(400, "Elenco dei file non valido.")
+    return await _git_call(git_panel.commit, _chat_root(cid), str(body.get("message") or ""), paths or None)
 
 
 @app.get("/api/chats/{cid}/workspace/file")

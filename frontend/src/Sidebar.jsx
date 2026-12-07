@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Activity, BookOpen, Boxes, Brain, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Folder, FolderInput, FolderOpen, GitBranch, LoaderCircle, Moon,
+  Activity, BookOpen, Boxes, Brain, CalendarClock, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Folder, FolderInput, FolderOpen, GitBranch, LoaderCircle, Moon,
   MoreHorizontal, PanelLeft, Pencil, Pin, PinOff, Plug, Plus, Search, Settings, SlidersHorizontal, Sparkles, SquarePen, Sun,
   Download, ShieldAlert, Trash2, Upload, X,
 } from 'lucide-react'
@@ -18,6 +18,7 @@ export const NAV = [
   { page: 'memory', label: 'Memoria', icon: Brain },
   { page: 'skills', label: 'Skill', icon: Sparkles },
   { page: 'tools', label: 'Tool e MCP', icon: Plug },
+  { page: 'schedules', label: 'Attività pianificate', icon: CalendarClock },
 ]
 
 const TURN_STATUS = {

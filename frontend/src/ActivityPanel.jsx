@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   ArrowLeft, BookOpen, Check, ChevronDown, ChevronLeft, ChevronRight, Circle, CircleDot, FilePlus2, FileMinus2, FilePen, FileText, Folder,
-  ExternalLink, FolderOpen, Globe, ListChecks, MemoryStick, RefreshCw, Undo2, X,
+  ExternalLink, FolderOpen, GitBranch, GitCommitHorizontal, Globe, ListChecks, MemoryStick, RefreshCw, Undo2, X,
 } from 'lucide-react'
 import { api, fmtBytes, timeAgo } from './api'
 import Markdown from './Markdown'
@@ -155,6 +155,111 @@ function FilesView({ chatId, tick, changedPaths }) {
       </div>
       {data && data.files.length === 0 && <div className="act-empty"><Folder size={26} /><div>Cartella vuota. Allega file o chiedi al modello di crearne.</div></div>}
       {data && data.files.length > 0 && <div className="tree"><TreeNode node={tree} depth={0} onOpen={setOpen} changed={changedPaths} /></div>}
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ git */
+const GIT_KIND = {
+  untracked: { label: 'Nuovo', cls: 'green', letter: 'U' },
+  added: { label: 'Aggiunto', cls: 'green', letter: 'A' },
+  modified: { label: 'Modificato', cls: 'blue', letter: 'M' },
+  renamed: { label: 'Rinominato', cls: 'blue', letter: 'R' },
+  copied: { label: 'Copiato', cls: 'blue', letter: 'C' },
+  deleted: { label: 'Eliminato', cls: 'red', letter: 'D' },
+  conflict: { label: 'Conflitto', cls: 'red', letter: '!' },
+}
+
+function GitView({ chatId, tick, running }) {
+  const { toast } = useApp()
+  const [state, setState] = useState(null)
+  const [open, setOpen] = useState(null)
+  const [diff, setDiff] = useState(null)
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+  const load = useCallback(() => {
+    if (!chatId) return
+    api.get(`/api/chats/${chatId}/git`).then(setState).catch((e) => setState({ error: e.message }))
+  }, [chatId])
+  useEffect(() => { load() }, [load, tick])
+  useEffect(() => {
+    if (!open) { setDiff(null); return }
+    let active = true
+    setDiff(null)
+    api.get(`/api/chats/${chatId}/git/diff?path=${encodeURIComponent(open)}`)
+      .then((d) => { if (active) setDiff(d) }).catch((e) => { if (active) setDiff({ error: e.message }) })
+    return () => { active = false }
+  }, [chatId, open, tick])
+  const act = async (fn, done) => {
+    setBusy(true)
+    try { setState(await fn()); done?.() } catch (e) { toast(e.message, 'error') } finally { setBusy(false) }
+  }
+  const commit = () => act(() => api.post(`/api/chats/${chatId}/git/commit`, { message }), () => { setMessage(''); setOpen(null); toast('Commit registrato') })
+  if (!chatId) return <div className="act-empty"><GitBranch size={26} /><div>La cartella di lavoro viene creata con il primo messaggio.</div></div>
+  if (!state) return <div className="tiny muted" style={{ padding: 14 }}>Caricamento…</div>
+  if (state.error) return <div className="act-empty"><GitBranch size={26} /><div>{state.error}</div></div>
+  if (!state.available) return (
+    <div className="act-empty"><GitBranch size={26} /><div>Git non è installato su questo PC.</div>
+      <div className="tiny faint mono">winget install Git.Git</div></div>
+  )
+  if (!state.repo) return (
+    <div className="act-empty"><GitBranch size={26} />
+      <div>La cartella di lavoro non è un repository Git.</div>
+      <div className="tiny faint">Con Git puoi registrare versioni dei file e confrontarle con quelle precedenti.</div>
+      <button className="btn sm primary" disabled={busy || running} onClick={() => act(() => api.post(`/api/chats/${chatId}/git/init`), () => toast('Repository creato'))}>
+        <GitBranch size={13} /> Inizializza repository</button>
+    </div>
+  )
+  const files = state.files || []
+  return (
+    <div>
+      <div className="act-toolbar">
+        <GitBranch size={14} className="muted" />
+        <span className="small grow ellipsis" title={state.toplevel}>{state.branch}{state.prefix ? <span className="tiny muted mono"> · {state.prefix}</span> : null}</span>
+        {(state.ahead > 0 || state.behind > 0) && <span className="tiny muted" title={`Rispetto a ${state.upstream}`}>↑{state.ahead} ↓{state.behind}</span>}
+        <button className="icon-btn sm" title="Aggiorna" aria-label="Aggiorna stato Git" onClick={load}><RefreshCw size={13} /></button>
+      </div>
+      {files.length === 0 ? <div className="tiny muted git-clean"><Check size={13} /> Nessuna modifica da registrare.</div> : <>
+        {files.map((f) => {
+          const K = GIT_KIND[f.status] || GIT_KIND.modified
+          const isOpen = open === f.path
+          return (
+            <div key={f.path} className="change">
+              <button type="button" className="change-head" aria-expanded={isOpen} onClick={() => setOpen(isOpen ? null : f.path)}>
+                {isOpen ? <ChevronDown size={13} className="faint" /> : <ChevronRight size={13} className="faint" />}
+                <span className={`git-letter ${K.cls}`} title={K.label}>{K.letter}</span>
+                <span className="ellipsis mono small grow" title={f.path}>{f.path}</span>
+                {f.staged && <span className="badge" title="Già nell’area di staging">staged</span>}
+              </button>
+              {isOpen && (!diff ? <div className="tiny muted change-action">Caricamento…</div>
+                : diff.error ? <div className="tiny change-action" style={{ color: 'var(--danger)' }}>{diff.error}</div>
+                  : diff.binary ? <div className="tiny muted change-action">File binario: confronto testuale non disponibile.</div>
+                    : diff.diff ? <Diff text={diff.diff} /> : <div className="tiny muted change-action">Nessuna differenza testuale.</div>)}
+            </div>
+          )
+        })}
+        {state.truncated && <div className="tiny muted change-action">Mostro i primi {files.length} file.</div>}
+        <div className="git-commit">
+          <textarea className="textarea" rows={2} value={message} placeholder="Messaggio di commit…" aria-label="Messaggio di commit"
+            onChange={(e) => setMessage(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && message.trim() && !busy && !running) commit() }} />
+          <button className="btn sm primary" disabled={busy || running || !message.trim()}
+            title={running ? 'Attendi la fine del turno' : 'Registra tutte le modifiche della cartella'}
+            onClick={commit}>
+            <GitCommitHorizontal size={14} /> Commit di {files.length} file</button>
+        </div>
+      </>}
+      {state.commits?.length > 0 && <>
+        <div className="act-subhead tiny muted">Cronologia</div>
+        {state.commits.map((c) => (
+          <div key={c.hash} className="git-log-row" title={`${c.hash} · ${c.author}`}>
+            <GitCommitHorizontal size={13} className="faint" />
+            <span className="small grow ellipsis">{c.subject}</span>
+            <span className="tiny faint mono">{c.hash}</span>
+            <span className="tiny muted">{timeAgo(c.time)}</span>
+          </div>
+        ))}
+      </>}
     </div>
   )
 }
@@ -353,6 +458,7 @@ export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab
     { id: 'files', label: 'File' },
     { id: 'changes', label: 'Modifiche', n: changes?.length || '' },
     { id: 'sources', label: 'Fonti', n: sources.length || '' },
+    { id: 'git', label: 'Git' },
   ]
   return (
     <div className="side-panel activity">
@@ -368,6 +474,7 @@ export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab
         {tab === 'files' && <FilesView chatId={chatId} tick={revision} changedPaths={changedPaths} />}
         {tab === 'changes' && <ChangesView chatId={chatId} changes={chatId ? changes : []} running={running}
           onRestored={() => setRestoreTick((n) => n + 1)} />}
+        {tab === 'git' && <GitView chatId={chatId} tick={revision} running={running} />}
         {tab === 'sources' && <SourcesView chatId={chatId} sources={sources} filtered={filtered} onShowAll={onShowAll} onDocument={onDocument} />}
       </div>
     </div>

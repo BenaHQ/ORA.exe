@@ -70,6 +70,16 @@ I modelli locali e API con supporto agli strumenti possono chiedere chiarimenti 
 
 Dopo un riavvio del backend, **Richieste recuperate** mostra i messaggi rimasti in coda e i turni interrotti, con la bozza della risposta quando disponibile. Con **Invia** o **Riprendi** scegli cosa eseguire con il modello selezionato. Lumen continua dalla cronologia salvata e chiede una nuova approvazione quando lo prevedono i permessi della chat.
 
+### Attività pianificate
+
+In **Attività pianificate** puoi far partire un prompt da solo: ogni giorno o in giorni scelti a un orario, a intervalli regolari o una sola volta. Per ogni attività scegli modello (locale, API o CLI), permessi e progetto. A ogni esecuzione Lumen apre una nuova chat con il risultato, contrassegnata dal nome dell'attività; le richieste di approvazione compaiono in **Attività delle chat**. **Esegui ora** avvia subito l'attività.
+
+Lumen deve essere in esecuzione, anche solo nella tray. Se era chiuso all'orario previsto, l'esecuzione persa parte una sola volta alla riapertura.
+
+### Git nella cartella di lavoro
+
+Nel pannello **Avanzamento, file e modifiche → Git** vedi il ramo, i file modificati o nuovi con il loro diff e gli ultimi commit della cartella di lavoro. Puoi inizializzare un repository e registrare tutte le modifiche con un messaggio (Ctrl+Invio). Se Git non ha un'identità configurata, i commit risultano di "Lumen Studio". Per le chat senza progetto il repository resta nella cartella della chat.
+
 ### Ricerca nelle conversazioni
 
 Con **Ctrl+K** cerca nei titoli e nel testo di messaggi, risposte, chiarimenti e risultati degli strumenti. I risultati testuali mostrano un estratto e aprono il messaggio, anche se il suo contesto è stato compattato. Dalla ricerca rapida puoi restringere i risultati alla chat aperta.
