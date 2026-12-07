@@ -9,6 +9,7 @@ import { api, submitChatTurn } from './api'
 import Composer from './Composer'
 import ActivityPanel, { DocumentSourceDialog, WorkspaceFileDialog } from './ActivityPanel'
 import OpenInMenu from './OpenInMenu'
+import { ScheduleEditor } from './SchedulesPage'
 import { GuardBadge, GuardOpinion } from './GuardPanel'
 import Markdown from './Markdown'
 import ModelPicker, { EnginePill, loadModel } from './ModelPicker'
@@ -187,7 +188,7 @@ function UserAttachments({ meta, onOpenFile }) {
   )
 }
 
-function Thread({ chatId, messages, live, onApprove, onReply, onRegenerate, onEdit, onBranch, streaming, sourceIndex, onSources, onDocument,
+function Thread({ chatId, messages, live, onApprove, onReply, onRegenerate, onEdit, onBranch, onSchedule, streaming, sourceIndex, onSources, onDocument,
   onOpenFile, showCompacted, onToggleCompacted, jump }) {
   const toolResults = new Map()
   const owners = new Map()
@@ -250,6 +251,7 @@ function Thread({ chatId, messages, live, onApprove, onReply, onRegenerate, onEd
             <CopyBtn text={m.content} />
             {!streaming && <button className="icon-btn sm" title="Crea ramo da qui" onClick={() => onBranch(m)}><GitBranch size={14} /></button>}
             {!streaming && <button className="icon-btn sm" title="Modifica e rinvia" onClick={() => onEdit(m)}><Pencil size={14} /></button>}
+            {m.content?.trim() && <button className="icon-btn sm" title="Pianifica questo messaggio" aria-label="Pianifica questo messaggio" onClick={() => onSchedule(m)}><CalendarClock size={14} /></button>}
           </div>
         </div>)
       return
@@ -493,6 +495,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const [documentSource, setDocumentSource] = useState(null)
   const [selectedFile, setSelectedFile] = useState(null)
   const [branchMessage, setBranchMessage] = useState(null)
+  const [scheduleMessage, setScheduleMessage] = useState(null)
   const [draft, setDraft] = useState(null)
   const [submittedDraft, setSubmittedDraft] = useState(null)
   const [versionsOpen, setVersionsOpen] = useState(false)
@@ -758,7 +761,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
           ) : (
             <div className="thread-inner">
               <Thread chatId={chatId} messages={messages} live={live} streaming={streaming} onApprove={approve} onReply={replyInput} onRegenerate={regenerate}
-                onEdit={edit} onBranch={setBranchMessage} sourceIndex={sourceIndex} onSources={openSources} onDocument={setDocumentSource}
+                onEdit={edit} onBranch={setBranchMessage} onSchedule={setScheduleMessage} sourceIndex={sourceIndex} onSources={openSources} onDocument={setDocumentSource}
                 onOpenFile={setSelectedFile} showCompacted={showCompacted} onToggleCompacted={() => setShowCompacted((open) => !open)} jump={jump} />
               {!streaming && !error && !recovered.some((item) => item.can_resume && item.user_message_id && !item.revision)
                 && messages.at(-1)?.role === 'user' && <div className="msg">
@@ -808,6 +811,10 @@ export default function ChatPage({ chatId, projectId, jump }) {
         <p className="small muted">Il modello selezionato riceverà questa proposta e userà i permessi della chat.</p>
         <div className="plan-proposal"><Markdown text={review.content} /></div>
       </Modal>}
+      {scheduleMessage && <ScheduleEditor onClose={() => setScheduleMessage(null)} initial={{
+        name: scheduleMessage.content.trim().split(/\s+/).slice(0, 6).join(' ').slice(0, 60),
+        prompt: scheduleMessage.content, project_id: chat?.project_id || projectId || '',
+      }} onSaved={() => nav('/schedules')} />}
       {branchMessage && chat && <BranchDialog chat={chat} message={branchMessage} onClose={() => setBranchMessage(null)} />}
       {draft && <EditMessageDialog draft={draft} busy={revisionSubmitting} onClose={() => setDraft(null)}
         onChange={(content) => setDraft((previous) => ({ ...previous, content }))} onSubmit={submitEdit} />}
