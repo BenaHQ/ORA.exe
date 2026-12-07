@@ -832,3 +832,11 @@ button.att-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .chat-col.with-terminal .composer-wrap { bottom: var(--terminal-h); }
 .chat-col.with-terminal .terminal-panel { height: var(--terminal-h); }
 @media (max-height: 640px) { .chat-col.with-terminal { --terminal-h: 180px; } }
+
+/* ------------------------------------------------------------------ plugin */
+.plugin-card.off { opacity: .6; }
+.plugin-parts { flex-wrap: wrap; gap: 6px; }
+.plugin-parts .chip { height: 24px; padding: 0 9px; font-size: 12px; cursor: default; }
+.plugin-desc { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.plugin-mcp { gap: 6px; border-top: 1px solid var(--border); padding-top: 8px; }
+.inline-link { display: inline; height: auto; padding: 0 2px; color: var(--primary); }

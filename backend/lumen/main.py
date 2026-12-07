@@ -26,7 +26,7 @@ from sse_starlette.sse import AppStatus, EventSourceResponse
 from . import chat as chatmod
 from . import chat_archive, chat_package
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import git_panel, model_comparison, open_with, project_instructions, schedules, semantic_index, terminal
+from . import git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal
 from .browser import browser
 from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
 from . import engine_updates, strata
@@ -1563,6 +1563,80 @@ async def toggle_skill(slug: str):
     disabled = set(s.get("skills_disabled", []))
     disabled.symmetric_difference_update({slug})
     save_settings({"skills_disabled": sorted(disabled)})
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- plugin
+def _plugin_view(record: dict) -> dict:
+    statuses = {s["name"]: s["status"] for s in mcp_manager.status()}
+    servers = mcp_client.load_config()["mcpServers"]
+    return {**record, "mcp_status": [
+        {"name": n, "status": statuses.get(n, "disabled" if servers.get(n, {}).get("disabled") else "starting"), "present": n in servers}
+        for n in record.get("mcp_servers", [])]}
+
+
+@app.get("/api/plugins")
+async def list_plugins():
+    installed = await asyncio.to_thread(plugins.list_installed)
+    found = await asyncio.to_thread(plugins.discoverable)
+    return {"plugins": [_plugin_view(p) for p in installed], "discoverable": found}
+
+
+async def _finish_install(fn, *args):
+    try:
+        record, servers = await asyncio.to_thread(fn, *args)
+    except FileExistsError as e:
+        raise HTTPException(409, str(e)) from e
+    except (ValueError, OSError) as e:
+        raise HTTPException(400, str(e)) from e
+    for name, spec in servers.items():
+        try:
+            await mcp_manager.configure(name, add=spec)
+        except ValueError:
+            pass  # nome occupato nel frattempo: il server resta descritto nel plugin
+    return _plugin_view(record)
+
+
+@app.post("/api/plugins/install", status_code=201)
+async def install_plugin(body: dict = Body(...)):
+    path = body.get("path")
+    if not isinstance(path, str) or not path.strip():
+        raise HTTPException(400, "Indica la cartella del plugin.")
+    return await _finish_install(plugins.install_path, path.strip())
+
+
+@app.post("/api/plugins/package", status_code=201)
+async def install_plugin_package(file: UploadFile = File(...)):
+    try:
+        return await _finish_install(plugins.install_zip, file.file, file.filename or "")
+    finally:
+        await file.close()
+
+
+@app.post("/api/plugins/{name}/toggle")
+async def toggle_plugin(name: str, body: dict = Body(...)):
+    if type(body.get("enabled")) is not bool:
+        raise HTTPException(400, "Indica se attivare il plugin.")
+    try:
+        return _plugin_view(await asyncio.to_thread(plugins.set_enabled, name, body["enabled"]))
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.delete("/api/plugins/{name}")
+async def uninstall_plugin(name: str):
+    try:
+        servers = await asyncio.to_thread(plugins.uninstall, name)
+    except FileNotFoundError as e:
+        raise HTTPException(404, str(e)) from e
+    except (ValueError, OSError) as e:
+        raise HTTPException(400, str(e)) from e
+    config = mcp_client.load_config()
+    removed = [n for n in servers if config["mcpServers"].pop(n, None) is not None]
+    if removed:
+        await mcp_manager.reload(config)
     return {"ok": True}
 
 

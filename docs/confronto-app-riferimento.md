@@ -16,7 +16,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Permessi (chiedi, intelligente, automatico, completo) | ✅ | Composer |
 | Browser integrato | ✅ | Pannello Browser |
 | Domande di chiarimento | ✅ | Schede di domanda in chat |
-| Plugin (pacchetti di skill, MCP e comandi installabili insieme) | ❌ | — |
+| Plugin (pacchetti di skill, MCP e comandi installabili insieme) | ✅ | Plugin |
 | Anteprima di artifact HTML interattivi | 🟡 | Anteprima HTML nella scheda File |
 
 ## Codex app (lavoro sul codice)
@@ -53,5 +53,4 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 
 1. **Fine-tuning** (Unsloth Studio). Richiede l'ambiente Python di Unsloth con CUDA. È la lacuna più grande ma anche la più costosa: va deciso se integrare Unsloth Studio, già installato, invece di replicarlo.
 2. **Worktree per attività parallele** (Codex). Ogni chat potrebbe lavorare in un worktree del repository del progetto, con merge alla fine.
-3. **Plugin** (Cowork). Un pacchetto installabile che unisce skill, server MCP e comandi.
-4. **Push e pull request** (Codex). Richiede credenziali GitHub e va confermato dall'utente a ogni invio.
+3. **Push e pull request** (Codex). Richiede credenziali GitHub e va confermato dall'utente a ogni invio.

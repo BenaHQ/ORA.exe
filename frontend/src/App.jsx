@@ -9,6 +9,7 @@ import ModelsPage from './ModelsPage'
 import { KnowledgePage, ProjectPage, SettingsPage, SkillsPage, ToolsPage } from './Pages'
 import MemoryPage from './MemoryPage'
 import SchedulesPage from './SchedulesPage'
+import PluginsPage from './PluginsPage'
 
 export default function App() {
   const { route, setPalette } = useApp()
@@ -32,6 +33,7 @@ export default function App() {
     case 'tools': page = <ToolsPage />; break
     case 'settings': page = <SettingsPage />; break
     case 'schedules': page = <SchedulesPage />; break
+    case 'plugins': page = <PluginsPage />; break
     default: page = <ChatPage key="new-chat" chatId={null} />
   }
   return (
