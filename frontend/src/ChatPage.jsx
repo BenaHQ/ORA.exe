@@ -493,6 +493,14 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const selection = localSelection(options.model)
   const localModel = (selection?.engine === 'strata' ? strataModels : models).find((m) => m.id === selection?.modelId)
   const [panel, setPanel] = useState(null)
+  // Il pannello aperto da solo durante un turno (piano, file modificati) può lasciare il posto all'anteprima.
+  const autoPending = useRef(false)
+  const panelAuto = useRef(false)
+  const setPanelAuto = useCallback((value) => setPanel((prev) => {
+    const next = typeof value === 'function' ? value(prev) : value
+    if (next !== prev) autoPending.current = true
+    return next
+  }), [])
   const [editText, setEditText] = useState(undefined)
   const [activityTab, setActivityTab] = useState('plan')
   const [sourceTurn, setSourceTurn] = useState(null)
@@ -520,11 +528,12 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const [executingProposal, setExecutingProposal] = useState(false)
   const [showCompacted, setShowCompacted] = useState(false)
   const { chat, messages, live, loading, streaming, error, revising, revisionFailed, plan, tick, queue, recovered, observe, approve, replyInput, stop } =
-    useChatTurns(chatId, setPanel, setActivityTab)
+    useChatTurns(chatId, setPanelAuto, setActivityTab)
   const loadedArtifacts = useArtifacts(chat ? chatId : null, tick)
   const artifacts = useMemo(() => loadedArtifacts || [], [loadedArtifacts])
   const [artifactPath, setArtifactPath] = useState(null)
   const seenArtifacts = useRef(null)
+  useEffect(() => { panelAuto.current = autoPending.current; autoPending.current = false }, [panel])
   useEffect(() => {
     // Alla prima lettura registra i file già presenti; poi apre il pannello quando il modello ne crea o aggiorna uno.
     if (!loadedArtifacts) return
@@ -533,7 +542,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
     seenArtifacts.current = now
     if (!known) return
     const fresh = artifacts.find((a) => known.get(a.path) !== a.updated)
-    if (fresh && (panel === null || panel === 'artifact')) {
+    if (fresh && (panel === null || panel === 'artifact' || (panel === 'activity' && panelAuto.current))) {
       setArtifactPath(fresh.path)
       setPanel('artifact')
     }
