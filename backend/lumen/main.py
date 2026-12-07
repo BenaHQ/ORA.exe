@@ -1062,8 +1062,8 @@ async def chat_review_state(cid: str):
 
 
 @app.post("/api/chats/{cid}/review")
-async def chat_review_run(cid: str):
-    return await auto_review.run_now(cid, _chat_root(cid))
+async def chat_review_run(cid: str, body: dict = Body(default={})):
+    return await auto_review.run_now(cid, _chat_root(cid), str(body.get("scope") or "changes"))
 
 
 @app.put("/api/chats/{cid}/review")

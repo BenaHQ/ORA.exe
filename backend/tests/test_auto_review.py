@@ -87,3 +87,36 @@ class Run(unittest.TestCase):
             return auto_review.get("c3")
         res = asyncio.run(go())
         self.assertEqual((res["status"], res["running"]), ("done", False))
+
+
+class BranchDiff(unittest.TestCase):
+    def setUp(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = base / "repo"
+        self.root.mkdir()
+        self.enterContext(patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": str(base / "nessuna"), "GIT_CONFIG_NOSYSTEM": "1"}))
+        git_panel.init(self.root)
+        (self.root / "a.py").write_text("a = 1\n", "utf-8")
+        git_panel.commit(self.root, "base")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.root), *args], check=True, capture_output=True)
+
+    def test_whole_branch_against_main(self):
+        with self.assertRaises(git_panel.GitError):
+            git_panel.branch_review_diff(self.root)  # su main non c'è un ramo di partenza diverso
+        self.git("checkout", "-q", "-b", "funzione")
+        with self.assertRaises(git_panel.GitError):
+            git_panel.branch_review_diff(self.root)  # nessuna differenza
+        (self.root / "b.py").write_text("b = 2\n", "utf-8")
+        git_panel.commit(self.root, "Aggiunge b")
+        (self.root / "a.py").write_text("a = 3\n", "utf-8")
+        git_panel.commit(self.root, "Cambia a")
+        (self.root / "c.py").write_text("c = 4\n", "utf-8")  # non ancora registrato ma tracciato dopo add
+        self.git("add", "c.py")
+        res = git_panel.branch_review_diff(self.root)
+        self.assertEqual((res["base"], res["branch"], res["files"]), ("main", "funzione", 3))
+        self.assertEqual(res["commits"], ["Cambia a", "Aggiunge b"])
+        for text in ("+b = 2", "+a = 3", "+c = 4"):
+            self.assertIn(text, res["diff"])
+        self.assertIn("rispetto a main", auto_review._request(res))

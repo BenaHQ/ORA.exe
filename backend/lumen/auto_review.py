@@ -90,10 +90,10 @@ def parse(content: str) -> dict:
     return {"summary": str(data.get("summary") or "").strip(), "findings": findings[:30]}
 
 
-async def run(cid: str, root: Path, *, force: bool = True) -> dict:
+async def run(cid: str, root: Path, *, force: bool = True, scope: str = "changes") -> dict:
     """Rivede il diff attuale. Senza force salta se il diff è identico all'ultima revisione riuscita."""
     try:
-        review = await asyncio.to_thread(git_panel.review_diff, root)
+        review = await asyncio.to_thread(git_panel.branch_review_diff if scope == "branch" else git_panel.review_diff, root)
     except git_panel.GitError as e:
         return _save(cid, status="error", error=str(e), finished=time.time())
     digest = hashlib.sha256(review["diff"].encode("utf-8")).hexdigest()
@@ -111,7 +111,7 @@ async def run(cid: str, root: Path, *, force: bool = True) -> dict:
                     r = await c.post(f"{manager.base_url()}/chat/completions", json={
                         "model": state.get("served_id") or "local", "stream": False, "temperature": 0.2, "max_tokens": 4000,
                         "messages": [{"role": "system", "content": SYSTEM},
-                                     {"role": "user", "content": f"Ramo {review['branch']}, {review['files']} file modificati.\n\n```diff\n{review['diff']}\n```"}],
+                                     {"role": "user", "content": _request(review)}],
                         "chat_template_kwargs": {"enable_thinking": False},
                     })
                     r.raise_for_status()
@@ -124,8 +124,18 @@ async def run(cid: str, root: Path, *, force: bool = True) -> dict:
                 model = state.get("model_name") or state.get("served_id") or "locale"
     except (httpx.HTTPError, ValueError, KeyError) as e:
         return _save(cid, status="error", error=str(e) or e.__class__.__name__, finished=time.time())
-    return _save(cid, status="done", error="", digest=digest, branch=review["branch"], files=review["files"],
-                 omitted=review["omitted"], model=model, finished=time.time(), **result)
+    return _save(cid, status="done", error="", digest=digest, scope=scope, base=review.get("base"), branch=review["branch"],
+                 files=review["files"], omitted=review["omitted"], model=model, finished=time.time(), **result)
+
+
+def _request(review: dict) -> str:
+    if review.get("base"):
+        commits = "".join(f"- {c}\n" for c in review.get("commits", [])[:30])
+        head = (f"Revisione del ramo {review['branch']} rispetto a {review['base']} ({review['files']} file), come una pull request.\n"
+                + (f"Commit:\n{commits}" if commits else ""))
+    else:
+        head = f"Ramo {review['branch']}, {review['files']} file modificati e non ancora registrati.\n"
+    return f"{head}\n```diff\n{review['diff']}\n```"
 
 
 def schedule(cid: str, root: Path) -> bool:
@@ -140,10 +150,10 @@ def schedule(cid: str, root: Path) -> bool:
     return True
 
 
-async def run_now(cid: str, root: Path) -> dict:
+async def run_now(cid: str, root: Path, scope: str = "changes") -> dict:
     if cid in _TASKS and not _TASKS[cid].done():
         return get(cid)
-    task = asyncio.get_running_loop().create_task(run(cid, root))
+    task = asyncio.get_running_loop().create_task(run(cid, root, scope="branch" if scope == "branch" else "changes"))
     _TASKS[cid] = task
     try:
         return await asyncio.shield(task)

@@ -237,6 +237,7 @@ function ReviewCard({ chatId, tick, running }) {
   const comments = useContext(DiffComments)
   const [state, setState] = useState(null)
   const [open, setOpen] = useState(true)
+  const [scope, setScope] = useState('changes')
   const load = useCallback(() => { api.get(`/api/chats/${chatId}/review`).then(setState).catch(() => setState(null)) }, [chatId])
   useEffect(() => { load() }, [load, tick])
   useEffect(() => {
@@ -255,9 +256,12 @@ function ReviewCard({ chatId, tick, running }) {
         <b className="small grow">Revisione del modello</b>
         <label className="row tiny muted" style={{ gap: 6 }} title="Dopo ogni risposta che modifica file, il modello locale rivede il diff">
           Automatica <Switch on={state.auto} onChange={async (auto) => setState(await api.put(`/api/chats/${chatId}/review`, { auto }))} /></label>
-        <button className="btn sm ghost" disabled={busy || running} title="Rivedi ora le modifiche non registrate" onClick={async () => {
+        <select className="input sm" style={{ width: 'auto' }} value={scope} aria-label="Cosa rivedere" disabled={busy}
+          onChange={(e) => setScope(e.target.value)} title="Modifiche: solo ciò che non è ancora registrato. Ramo: tutto il lavoro del ramo rispetto a main, come una pull request">
+          <option value="changes">Modifiche</option><option value="branch">Ramo</option></select>
+        <button className="btn sm ghost" disabled={busy || running} title={scope === 'branch' ? 'Rivedi tutto il ramo rispetto al ramo di partenza' : 'Rivedi ora le modifiche non registrate'} onClick={async () => {
           setState({ ...state, running: true })
-          try { const res = await api.post(`/api/chats/${chatId}/review`); setState(res); if (res.status === 'error') toast(res.error, 'error') }
+          try { const res = await api.post(`/api/chats/${chatId}/review`, { scope }); setState(res); if (res.status === 'error') toast(res.error, 'error') }
           catch (e) { toast(e.message, 'error'); load() }
         }}><RefreshCw size={13} className={busy ? 'spin' : ''} /> {busy ? 'In corso…' : 'Rivedi'}</button>
       </div>
@@ -265,7 +269,7 @@ function ReviewCard({ chatId, tick, running }) {
       {state.status === 'done' && !busy && <>
         <button type="button" className="review-summary tiny" onClick={() => setOpen(!open)} aria-expanded={open}>
           {open ? <ChevronDown size={12} /> : <ChevronRight size={12} />}
-          <span className="grow">{findings.length ? (findings.length === 1 ? "1 segnalazione" : `${findings.length} segnalazioni`) : 'Nessun problema trovato'} · {state.model} · {timeAgo(state.finished)}</span>
+          <span className="grow">{findings.length ? (findings.length === 1 ? "1 segnalazione" : `${findings.length} segnalazioni`) : 'Nessun problema trovato'} · {state.scope === 'branch' ? `ramo rispetto a ${state.base}` : 'modifiche'} · {state.model} · {timeAgo(state.finished)}</span>
         </button>
         {open && <>
           {state.summary && <div className="small muted">{state.summary}</div>}
@@ -417,7 +421,7 @@ function GitView({ chatId, tick, running, onReview }) {
           }}><GitPullRequest size={13} /> Pull request</button>}
         {pr && <PullRequestDialog chatId={chatId} info={pr} onClose={() => setPr(null)} />}
       </div>}
-      {files.length > 0 && <ReviewCard chatId={chatId} tick={tick} running={running} />}
+      {(files.length > 0 || state.commits?.length > 0) && <ReviewCard chatId={chatId} tick={tick} running={running} />}
       {files.length === 0 ? <div className="tiny muted git-clean"><Check size={13} /> Nessuna modifica da registrare.</div> : <>
         {files.map((f) => {
           const K = GIT_KIND[f.status] || GIT_KIND.modified

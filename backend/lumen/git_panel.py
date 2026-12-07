@@ -159,6 +159,44 @@ def review_diff(root: Path) -> dict:
     return {"diff": "\n".join(parts), "files": len(state["files"]), "omitted": omitted, "branch": state["branch"]}
 
 
+def _base_ref(root: Path, branch: str) -> str | None:
+    """Ramo di partenza per una revisione del ramo: quello predefinito del remoto, altrimenti main o master locali."""
+    remote_head = _git(root, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD", check=False).strip()
+    for ref in (remote_head, "main", "master", "origin/main", "origin/master"):
+        if ref and ref != branch and _git(root, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", check=False).strip():
+            return ref
+    return None
+
+
+def branch_review_diff(root: Path) -> dict:
+    """Tutto il lavoro del ramo rispetto al ramo di partenza (commit e modifiche non registrate), come in una pull request."""
+    if not _repo(root):
+        raise GitError("La cartella non è un repository Git.")
+    branch = _branch(root)
+    base = _base_ref(root, branch)
+    if not base:
+        raise GitError("Non trovo un ramo di partenza (main o master) con cui confrontare questo ramo.")
+    merge_base = _git(root, "merge-base", base, "HEAD", check=False).strip()
+    if not merge_base:
+        raise GitError(f"Il ramo non ha una storia in comune con {base}.")
+    commits = [line for line in _git(root, "log", "--format=%s", f"{merge_base}..HEAD").splitlines() if line.strip()]
+    text = _git(root, "diff", "--no-color", "--relative", merge_base, "--", ".")
+    if not text.strip():
+        raise GitError(f"Il ramo non ha differenze rispetto a {base}.")
+    parts, omitted, size = [], [], 0
+    for block in re.split(r"(?m)^(?=diff --git )", text):
+        if not block.strip():
+            continue
+        name = re.search(r"^diff --git a/(.+?) b/", block, re.M)
+        if size + len(block) > MAX_REVIEW:
+            omitted.append(name.group(1) if name else "?")
+            continue
+        parts.append(block)
+        size += len(block)
+    return {"diff": "".join(parts), "files": len(parts) + len(omitted), "omitted": omitted, "branch": branch,
+            "base": base, "commits": commits}
+
+
 def _recycle(target: Path) -> None:
     """Sposta un file nel Cestino di Windows (recuperabile); altrove lo elimina."""
     if os.name != "nt":
