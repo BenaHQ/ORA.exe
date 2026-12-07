@@ -435,7 +435,8 @@ function useDiffComments(chatId) {
 export function diffCommentsPrompt(items) {
   const byFile = new Map()
   for (const c of items) byFile.set(c.path, [...(byFile.get(c.path) || []), c])
-  const parts = ['Ho dei commenti sulle modifiche ai file. Applicali uno per uno, poi riassumi cosa hai cambiato.']
+  const parts = ['Ho dei commenti sulle modifiche ai file. Applicali uno per uno, poi riassumi cosa hai cambiato.',
+    'Prima di modificare un file leggilo per intero: le righe citate sono solo un riferimento. Cambia solo ciò che chiede il commento e lascia intatto il resto del file.']
   for (const [path, list] of byFile) {
     parts.push(`\n### ${path}`)
     for (const c of list.sort((a, b) => a.line - b.line)) {
