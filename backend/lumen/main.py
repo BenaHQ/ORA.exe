@@ -26,7 +26,7 @@ from sse_starlette.sse import AppStatus, EventSourceResponse
 from . import chat as chatmod
 from . import chat_archive, chat_package
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal, worktrees
+from . import finetune, git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal, worktrees
 from .browser import browser
 from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
 from . import engine_updates, strata
@@ -49,6 +49,7 @@ async def lifespan(app: FastAPI):
     indexing_stop = threading.Event()
     indexing = asyncio.create_task(asyncio.to_thread(semantic_index.run, indexing_stop))
     scheduler = asyncio.create_task(schedules.loop())
+    finetune.load()
     try:
         yield
     finally:
@@ -1638,6 +1639,78 @@ async def toggle_skill(slug: str):
     disabled = set(s.get("skills_disabled", []))
     disabled.symmetric_difference_update({slug})
     save_settings({"skills_disabled": sorted(disabled)})
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- fine-tuning (CLI di Unsloth Studio)
+async def _ft_call(fn, *args, **kwargs):
+    try:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except (ValueError, OSError) as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/finetune")
+async def finetune_info():
+    return await asyncio.to_thread(finetune.info)
+
+
+@app.get("/api/finetune/doctor")
+async def finetune_doctor():
+    return await asyncio.to_thread(finetune.doctor)
+
+
+async def _free_gpu(body: dict) -> None:
+    if body.get("unload_engine"):
+        try:
+            await manager.unload()
+        except Exception as e:  # noqa: BLE001 - il motivo viene mostrato all'utente
+            raise HTTPException(409, f"Non riesco a scaricare il modello della chat: {e}") from e
+
+
+@app.post("/api/finetune/train", status_code=201)
+async def finetune_train(body: dict = Body(...)):
+    if not body.get("dry_run"):
+        await _free_gpu(body)
+    return await _ft_call(finetune.train, body)
+
+
+@app.get("/api/finetune/jobs/{job_id}")
+async def finetune_job(job_id: str, after: int = 0):
+    return await _ft_call(finetune.get, job_id, after)
+
+
+@app.post("/api/finetune/jobs/{job_id}/stop")
+async def finetune_stop(job_id: str):
+    return await _ft_call(finetune.stop, job_id)
+
+
+@app.delete("/api/finetune/jobs/{job_id}")
+async def finetune_delete(job_id: str):
+    await _ft_call(finetune.delete, job_id)
+    return {"ok": True}
+
+
+@app.post("/api/finetune/jobs/{job_id}/export", status_code=201)
+async def finetune_export(job_id: str, body: dict = Body(...)):
+    await _free_gpu(body)
+    return await _ft_call(finetune.export, job_id, str(body.get("checkpoint") or ""), str(body.get("format") or "gguf"),
+                          str(body.get("quantization") or "q4_k_m"), str(body.get("name") or ""))
+
+
+@app.post("/api/finetune/datasets", status_code=201)
+async def finetune_upload(file: UploadFile = File(...)):
+    try:
+        return await _ft_call(finetune.save_dataset, file.file, file.filename or "")
+    finally:
+        await file.close()
+
+
+@app.delete("/api/finetune/datasets/{name}")
+async def finetune_delete_dataset(name: str):
+    await _ft_call(finetune.delete_dataset, name)
     return {"ok": True}
 
 

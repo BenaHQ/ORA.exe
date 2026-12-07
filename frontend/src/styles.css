@@ -843,3 +843,10 @@ button.att-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .worktree-bar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
 .worktree-bar.on { background: color-mix(in srgb, var(--primary) 8%, transparent); }
 .git-sync { flex-wrap: wrap; gap: 6px; border-top: 0; }
+
+/* ------------------------------------------------------------------ fine-tuning */
+.grid.cols-4 { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); }
+.ft-log { max-height: 340px; overflow: auto; margin: 0; padding: 10px 12px; background: var(--code-bg, var(--hover)); border-radius: 8px; font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.ft-export { flex-wrap: wrap; gap: 6px; }
+.ft-export .input.sm { height: 30px; padding: 0 8px; font-size: 12.5px; width: auto; }
+.ft-advanced summary { cursor: pointer; }

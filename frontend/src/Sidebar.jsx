@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Activity, BookOpen, Boxes, Brain, CalendarClock, Puzzle, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Folder, FolderInput, FolderOpen, GitBranch, LoaderCircle, Moon,
+  Activity, BookOpen, Boxes, Brain, CalendarClock, Puzzle, Dumbbell, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Folder, FolderInput, FolderOpen, GitBranch, LoaderCircle, Moon,
   MoreHorizontal, PanelLeft, Pencil, Pin, PinOff, Plug, Plus, Search, Settings, SlidersHorizontal, Sparkles, SquarePen, Sun,
   Download, ShieldAlert, Trash2, Upload, X,
 } from 'lucide-react'
@@ -14,6 +14,7 @@ import FolderPermissions from './FolderPermissions'
 export const NAV = [
   { page: 'models', label: 'Modelli', icon: Boxes },
   { page: 'engine', label: 'Engine e tuning', icon: SlidersHorizontal },
+  { page: 'finetune', label: 'Fine-tuning', icon: Dumbbell },
   { page: 'knowledge', label: 'Conoscenza', icon: BookOpen },
   { page: 'memory', label: 'Memoria', icon: Brain },
   { page: 'skills', label: 'Skill', icon: Sparkles },

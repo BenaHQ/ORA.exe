@@ -45,10 +45,12 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Chat con modelli locali, parametri di sampling | ✅ | Chat, Impostazioni chat |
 | Tuning dell'engine per modello e benchmark | ✅ | Engine e tuning |
 | Confronto tra modelli | ✅ | Modelli → Confronta |
-| Fine-tuning (LoRA/QLoRA) | ❌ | — |
-| Preparazione dataset | ❌ | — |
-| Esportazione in GGUF dopo l'addestramento | ❌ | — |
+| Fine-tuning (LoRA/QLoRA) | ✅ | Fine-tuning (tramite la CLI di Unsloth Studio) |
+| Preparazione dataset | 🟡 | Caricamento file e dataset di Hugging Face, senza editor |
+| Esportazione in GGUF dopo l'addestramento | ✅ | Fine-tuning → Esporta |
 
-## Lacune principali
+## Lacune rimaste
 
-1. **Fine-tuning** (Unsloth Studio). Richiede l'ambiente Python di Unsloth con CUDA. È la lacuna più grande ma anche la più costosa: va deciso se integrare Unsloth Studio, già installato, invece di replicarlo.
+1. **Editor dei dataset** (Unsloth Studio): oggi si carica un file pronto o si usa un dataset di Hugging Face.
+2. **Commenti sul diff riga per riga** (Codex).
+3. **Artifact HTML interattivi** a pannello (Cowork): c'è l'anteprima HTML dei file, non un pannello dedicato.
