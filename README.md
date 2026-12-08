@@ -30,7 +30,7 @@ Requisiti: `uv`, Node.js (solo per compilare l'interfaccia), Chrome o Edge (per 
 | **Chat** | Streaming, ragionamento comprimibile con livello di effort (per i modelli locali i livelli sono letti dal chat template; per Claude, Codex e Antigravity si sceglie modello ed effort dal selettore), immagini (modelli con mmproj), statistiche tok/s, modifica/rigenera, compattazione del contesto automatica e manuale |
 | **Modelli** | I tuoi GGUF (cache Hugging Face, Unsloth Studio, `data/models`) con stima "sta in GPU / GPU+RAM"; ricerca e download dall'hub HF con proiettore visione |
 | **Engine e tuning** | Una pagina per modello: scegli l'engine (llama.cpp o Strata) e regoli i parametri raggruppati (contesto, KV cache, MoE/offload, batch, ragionamento, visione, speculative decoding, RoPE, avanzate). Comando generato visibile, log in tempo reale, benchmark con storico. Le impostazioni restano salvate per modello e per engine |
-| **Conoscenza** | Documenti (PDF, Word, Markdown, HTML, testo) indicizzati in locale con ricerca full-text; globali o per progetto |
+| **Conoscenza** | Indice locale globale o per progetto. Ricerca per parole e significato su documenti, immagini, audio e video con EmbeddingGemma 2 |
 | **Memoria** | Fatti che il modello salva e ritrova tra le chat |
 | **Skill** | Formato SKILL.md (compatibile con Claude Code, importabili) |
 | **Fine-tuning** | Addestramento LoRA, QLoRA o completo con la CLI di Unsloth Studio già installata: dataset da Hugging Face o da file, editor degli esempi (chat, istruzione/risposta, testo) per creare e correggere dataset JSONL, generazione di nuovi esempi con il modello locale caricato a partire da una descrizione, verifica della configurazione e del PC, log in tempo reale, esportazione in GGUF dentro `data/models` per usarlo in chat |
@@ -40,6 +40,12 @@ Requisiti: `uv`, Node.js (solo per compilare l'interfaccia), Chrome o Edge (per 
 | **Progetti** | Istruzioni, documenti e cartella di lavoro condivisi dalle chat del progetto |
 
 In **Modelli → Confronta** puoi inviare lo stesso prompt a due, tre o quattro modelli locali o API. Scegli una prova per un controllo rapido o tre per confrontare le mediane. Lumen conserva risposte, tempi, conteggi disponibili ed errori nella cronologia del confronto.
+
+Con **Utilizzo degli strumenti**, gli stessi modelli ricevono tre casi in italiano. Le prove misurano la scelta dello strumento, due chiamate in sequenza e la capacità di rispondere quando i dati sono già nel prompt. I risultati mostrano gli argomenti, i dati restituiti e l’esito di ogni caso. **Riusa casi e modelli** ripete le stesse varianti. Le chiamate usano dati sintetici e passano dagli stessi adattatori di streaming della chat.
+
+Ogni nuova prova conserva le impostazioni di confronto e i valori principali di avvio del motore. Con **Riusa prompt e modelli** prepari una nuova esecuzione. Con **Confronto di riferimento** affianchi due esecuzioni con lo stesso prompt e vedi le differenze di configurazione e tempi per i modelli in comune.
+
+In **Engine e tuning → Verifica piano di avvio** puoi leggere il piano di Strata per i valori nel pannello, compresi MTP, contesto, visione, riserva VRAM e file richiesti. Per la riserva VRAM, lascia il campo vuoto per usare il valore di Strata oppure inserisci `0` per chiedere esplicitamente zero MiB.
 
 In **Modelli**, i GGUF numerati compaiono come un’unica voce. Il catalogo conta le parti con lo stesso nome e lo stesso totale e indica quelle mancanti prima del caricamento. Per le immagini cerca il proiettore associato nella cartella del modello o nella radice del suo snapshot Hugging Face. Se l’abbinamento è ambiguo puoi impostare il file in **Engine e tuning**.
 
@@ -59,11 +65,13 @@ In **Modifica progetto → Applica permessi cartella** puoi scegliere l’access
 
 La modalità usa modelli locali o API. Per il progetto disattiva le CLI, Python, il browser integrato per l’assistente e le chiamate MCP, che usano permessi propri. Le azioni dirette dell’utente nella scheda File e i contenuti già presenti nella cronologia restano accessibili.
 
-Lo strumento **Eliminazione file** chiede conferma per ogni file anche con **Accesso completo**. Se il file cambia durante l’attesa, serve una nuova conferma. La scheda **Attività → Modifiche** conserva il ripristino quando è disponibile una copia del file. Nella scheda **Git**, **Revisione del modello** fa rivedere al modello locale le modifiche non registrate e mostra le segnalazioni per gravità; con **Automatica** la revisione parte da sola dopo ogni risposta che modifica file. Ogni segnalazione si può aggiungere ai commenti da inviare al modello. Passando il mouse su una riga del confronto (in **Modifiche** o **Git**) puoi lasciare un commento; i commenti si inviano al modello tutti insieme con **Invia al modello**, come in una revisione.
+Lo strumento **Eliminazione file** chiede conferma per ogni file anche con **Accesso completo**. Se il file cambia durante l’attesa, serve una nuova conferma. La scheda **Attività → Modifiche** conserva il ripristino quando è disponibile una copia del file. Nella scheda **Git**, **Revisione del modello** fa rivedere al modello locale le modifiche non registrate e mostra le segnalazioni per gravità; con **Automatica** la revisione parte da sola dopo ogni risposta che modifica file. Scegliendo **Ramo** invece di **Modifiche**, il modello rivede tutto il lavoro del ramo rispetto a main (commit compresi), come in una pull request. Ogni segnalazione si può aggiungere ai commenti da inviare al modello. Passando il mouse su una riga del confronto (in **Modifiche** o **Git**) puoi lasciare un commento; i commenti si inviano al modello tutti insieme con **Invia al modello**, come in una revisione.
 
 ### Turni in background
 
 Puoi cambiare chat, ricaricare la pagina o chiudere la finestra mentre un turno è attivo. Quando riapri la chat, ritrovi la risposta in corso, le richieste di approvazione e i messaggi in coda. **Interrompi** ferma il turno corrente. I messaggi in coda partono in ordine quando quel turno termina.
+
+Il compositore salva le bozze di testo, immagini e file nel browser, separandole per chat e per nuovo messaggio di progetto. Puoi cambiare pagina e ritrovarle riaprendo Lumen con lo stesso profilo del browser. I file vengono caricati nella chat all’invio. Se due finestre modificano la stessa bozza, Lumen conserva una copia recuperabile.
 
 Fai clic sul conteggio accanto al campo di composizione per vedere l’ordine dei messaggi in coda, modificarne il testo o rimuoverli prima che partano.
 
@@ -72,6 +80,16 @@ Da **Attività delle chat** nella barra laterale vedi i turni in corso, i messag
 I modelli locali e API con supporto agli strumenti possono chiedere chiarimenti nella scheda **Domande del modello**. Scegli un’opzione, scrivi una risposta libera o salta la richiesta per far proseguire il turno. Le risposte inviate entrano nella cronologia.
 
 Dopo un riavvio del backend, **Richieste recuperate** mostra i messaggi rimasti in coda e i turni interrotti, con la bozza della risposta quando disponibile. Con **Invia** o **Riprendi** scegli cosa eseguire con il modello selezionato. Lumen continua dalla cronologia salvata e chiede una nuova approvazione quando lo prevedono i permessi della chat.
+
+### Attività remote via SSH
+
+Da una chat aperta, usa **Attività remote** oppure `/remoto`. Puoi anche partire da un piano già preparato con **Esegui sul remoto** e rivedere il testo prima di inviarlo. Il collegamento richiede una seconda istanza Lumen compatibile, in ascolto su `127.0.0.1` sul computer remoto, e una configurazione OpenSSH con accesso a chiave e host già verificato.
+
+Indica utente e host, oppure un alias di OpenSSH, e la porta dell’app sul computer remoto (di solito 8890). Scegli un modello locale o API disponibile sul remoto e seleziona un progetto remoto oppure una cartella dedicata all’attività. Lumen invia il testo della richiesta. Il turno usa i documenti, gli strumenti e i permessi dell’istanza remota. I file elaborati restano sul remoto.
+
+La chat conserva il riferimento al turno. Quando riapri **Attività remote** puoi controllare lo stato, rispondere alle domande e alle richieste di autorizzazione, interrompere l’esecuzione o copiare la risposta. Il computer remoto continua a lavorare quando chiudi l’app locale. Se un invio perde la connessione, **Verifica e avvia** riusa lo stesso identificativo.
+
+Al termine, **Esamina file** apre il confronto dell’ultima modifica registrata per ogni file. Puoi scaricare la versione registrata o importarla in `allegati/remoto-…` nella chat locale. L’importazione usa i permessi della cartella locale e conserva le copie già esistenti. L’archivio conserva fino a 16 MiB per file e 32 MiB per turno, compresi i file binari.
 
 ### Attività pianificate
 
@@ -86,6 +104,8 @@ Nel pannello **Avanzamento, file e modifiche → Git** vedi il ramo, i file modi
 Se il repository ha un remoto, la stessa scheda mostra il ramo seguito. **Controlla** fa un fetch, **Pull** applica i commit nuovi solo in avanti, **Push** (o **Pubblica ramo**) invia i commit dopo una conferma. Lumen usa le credenziali Git già configurate sul PC. Con un remoto GitHub o GitLab, **Pull request** propone titolo e descrizione presi dai commit del ramo. Su GitHub la crea direttamente (anche come bozza) se sul PC c'è [GitHub CLI](https://cli.github.com) collegata con `gh auth login` o la variabile `GH_TOKEN`; altrimenti apre la pagina di GitHub o GitLab già compilata.
 
 Nelle chat di un progetto la cui cartella è un repository Git, **Crea worktree** fa lavorare la chat su un ramo `lumen/…` in una cartella separata (`data/worktrees`), partendo dall'ultimo commit del progetto. Il modello, il terminale e la scheda File usano il worktree. La cartella del progetto resta com'è, così più chat possono lavorare in parallelo. Dopo il commit, **Unisci** porta il ramo nel ramo attivo del progetto. In caso di conflitto l'unione viene annullata e la cartella resta intatta. **Rimuovi** elimina il worktree ma conserva il ramo. Anche eliminando la chat il ramo resta, e un worktree con modifiche non registrate non viene cancellato.
+
+Con **Git → Rivedi pull request GitHub**, incolla l’indirizzo di una pull request di un remoto del repository. Lumen usa il modello locale già caricato per rivedere le patch testuali e mostra quanti file ha analizzato. La revisione resta nella chat. Per pubblicare, seleziona i commenti sulle righe aggiunte e conferma con **Pubblica su GitHub**. La pubblicazione usa GitHub CLI oppure `GH_TOKEN` e richiede il permesso di scrittura sulle pull request. Se cambiano i commit della pull request serve una nuova revisione.
 
 ### Terminale e app esterne
 
@@ -114,6 +134,8 @@ Con **Rivedi ed esegui il piano** puoi leggere la proposta e avviare un nuovo tu
 Nel selettore **Modelli locali** scegli l’engine e il modello. Quando invii il messaggio, Lumen usa il profilo di **Engine e tuning** e carica il modello se serve. Un turno che richiede un altro modello aspetta che l’engine si liberi. La chat ricorda l’ultimo modello usato, anche quando nel frattempo ne hai caricato un altro.
 
 Puoi passare a un modello API o CLI nella stessa conversazione. Il modello scelto riceve la cronologia della chat secondo le capacità della connessione.
+
+Al cambio di modello, i risultati degli strumenti precedenti arrivano con lo strumento che li ha prodotti, l’esito e le fonti salvate, quando disponibili. **Gestisci contesto** mostra da quale modello arriva il contesto e quanti risultati sono stati inclusi come riferimenti.
 
 ### Rami della conversazione
 
@@ -147,6 +169,10 @@ In **Skill** puoi importare pacchetti da `~/.claude/skills`, `~/.agents/skills` 
 
 ### Ricerca web e fonti
 
+In **Conoscenza**, scegli **Immagine di riferimento** per cercare per somiglianza con EmbeddingGemma 2. Il filtro del tipo di contenuto vale anche per le ricerche testuali. L’immagine usata come domanda viene elaborata sul PC e la raccolta conserva i documenti aggiunti tramite il caricamento. Il riepilogo sopra i risultati mostra il metodo effettivo e segnala quando l’indice non è disponibile per il filtro scelto.
+
+Con **Clip audio o video di riferimento** puoi partire da un file fino a 64 MiB e scegliere l’intervallo da confrontare. Per i video puoi usare le immagini (fino a 12 secondi) oppure la traccia audio (fino a 20 secondi, come per i file audio). Il confronto avviene localmente e il file di riferimento viene rimosso dopo l’estrazione della clip.
+
 Il pannello **Fonti** raccoglie i risultati web e i passaggi consultati nei documenti. Le citazioni ai documenti aprono l’estratto salvato nella chat. Per i PDF indicizzati per pagina puoi aprire anche l’originale alla pagina corrispondente. In **Conoscenza**, **Aggiorna indice** verifica il contenuto dei documenti già caricati prima di indicizzarli per pagina.
 
 Su Windows, Lumen usa l’OCR locale sulle pagine PDF prive di testo incorporato. Le pagine riconosciute sono contrassegnate con **OCR** in ricerca e nelle fonti della chat. Il riconoscimento usa le lingue OCR installate in Windows e dà precedenza alle preferenze del profilo. Se alcune pagine non vengono elaborate, **Aggiorna indice** ripete il riconoscimento dal PDF archiviato.
@@ -170,6 +196,8 @@ Se il server richiede una chiave, indica il **nome** della variabile d'ambiente 
 Le connessioni API usano lo streaming per le risposte testuali. In **Impostazioni per modello** puoi modificare finestra di contesto, budget di generazione, immagini e strumenti senza cambiare i predefiniti per gli altri modelli. Un campo numerico vuoto eredita la connessione. Per un server compatibile con OpenAI puoi scegliere il parametro usato per il budget.
 
 Il catalogo mostra i dati dichiarati quando disponibili per Anthropic, Gemini e OpenRouter. Usa **Applica dati del catalogo** per copiarli nel profilo e regola i limiti prima di salvare. Quando selezioni un modello API, Lumen invia il contesto della chat al server indicato e applica i permessi ai tool disponibili per quel modello.
+
+Con **Ollama**, Lumen propone `http://127.0.0.1:11434` e cerca i modelli già presenti sul server. L’aggiunta dal catalogo importa il supporto a strumenti, immagini e ragionamento quando dichiarato dal modello. In chat puoi scegliere i livelli di ragionamento esposti dal modello. La finestra di contesto e il budget di generazione restano modificabili nel profilo e, se impostati, vengono inviati a Ollama con la richiesta.
 
 ## Engine
 

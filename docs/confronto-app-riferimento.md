@@ -8,6 +8,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 |---|---|---|
 | Cartella di lavoro per chat e progetto | ✅ | Attività → File |
 | Progetti con istruzioni, documenti e memoria | ✅ | Progetti |
+| Ricerca locale per parole e somiglianza tra documenti e media | ✅ | Conoscenza, con EmbeddingGemma 2 e riferimenti da immagine, clip video o traccia audio |
 | Skill (SKILL.md) richiamabili con / | ✅ | Skill, composer |
 | Connettori MCP | ✅ | Tool e MCP |
 | Attività pianificate | ✅ | Attività pianificate, `/pianifica` |
@@ -28,6 +29,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Annulla modifiche per file | ✅ | Attività → Git |
 | Code review dal modello | ✅ | Attività → Git, `/revisione` |
 | Revisione automatica delle modifiche | ✅ | Attività → Git → Revisione del modello → Automatica (modello locale, dopo ogni risposta che modifica file) |
+| Revisione di tutto il ramo, come una PR | ✅ | Attività → Git → Revisione del modello → Ramo |
 | Terminale integrato | ✅ | Ctrl+J, `/terminale` |
 | Apri in editor e terminale esterni | ✅ | Apri in |
 | Comandi / | ✅ | Composer |
@@ -36,6 +38,8 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Worktree Git isolati per attività parallele | ✅ | Attività → Git → Crea worktree |
 | Push, pull e pull request | ✅ | Attività → Git: PR creata direttamente con GitHub CLI o `GH_TOKEN`, altrimenti pagina di GitHub/GitLab già compilata |
 | Commenti sul diff riga per riga | ✅ | Attività → Modifiche o Git, poi «Invia al modello» |
+| Revisione delle pull request su GitHub | ✅ | Attività → Git → Rivedi pull request GitHub, con pubblicazione dei commenti selezionati |
+| Esecuzione su un computer remoto | ✅ | Attività remote della chat, con una seconda istanza Lumen raggiungibile via SSH |
 
 ## Unsloth Studio (modelli locali)
 
@@ -44,6 +48,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Catalogo GGUF locale con stima VRAM | ✅ | Modelli |
 | Ricerca e download dall'hub Hugging Face | ✅ | Modelli, Download |
 | Chat con modelli locali, parametri di sampling | ✅ | Chat, Impostazioni chat |
+| Uso di modelli già serviti da altre applicazioni | ✅ | Connessioni API compatibili con OpenAI, Ollama nativo, Anthropic Messages e Gemini GenerateContent |
 | Tuning dell'engine per modello e benchmark | ✅ | Engine e tuning |
 | Confronto tra modelli | ✅ | Modelli → Confronta |
 | Fine-tuning (LoRA/QLoRA) | ✅ | Fine-tuning (tramite la CLI di Unsloth Studio) |
@@ -53,5 +58,4 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 
 ## Lacune rimaste
 
-1. **Esecuzione in cloud** (Codex): le attività girano su questo PC, nei worktree locali, non su macchine remote.
-2. **Revisione delle pull request su GitHub** (Codex commenta direttamente le PR): la revisione automatica di Lumen lavora sulle modifiche locali.
+1. **Ambienti cloud gestiti** (Codex): Lumen usa una seconda istanza configurata dall’utente per eseguire i turni su un computer remoto.
