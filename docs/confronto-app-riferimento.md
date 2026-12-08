@@ -30,6 +30,7 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Code review dal modello | ✅ | Attività → Git, `/revisione` |
 | Revisione automatica delle modifiche | ✅ | Attività → Git → Revisione del modello → Automatica (modello locale, dopo ogni risposta che modifica file) |
 | Revisione di tutto il ramo, come una PR | ✅ | Attività → Git → Revisione del modello → Ramo |
+| Revisione pubblicata come commenti sulla PR di GitHub | ✅ | Revisione del ramo → Pubblica sulla PR (con GitHub CLI o `GH_TOKEN`) |
 | Terminale integrato | ✅ | Ctrl+J, `/terminale` |
 | Apri in editor e terminale esterni | ✅ | Apri in |
 | Comandi / | ✅ | Composer |

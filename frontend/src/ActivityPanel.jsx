@@ -10,6 +10,8 @@ import { useApp } from './store'
 import { archiveAssetUrl, originalDocumentUrl, sourceLocation } from './chatSources'
 import DocumentMedia from './DocumentMedia'
 import OpenInMenu from './OpenInMenu'
+import GitHubReviewDialog from './GitHubReviewDialog'
+import WebResearchHistory, { WebSourceLink } from './WebResearchHistory'
 
 /* ------------------------------------------------------------------ avanzamento */
 function PlanView({ plan, running }) {
@@ -287,6 +289,12 @@ function ReviewCard({ chatId, tick, running }) {
           {findings.length > 1 && comments && <button className="btn sm ghost" style={{ alignSelf: 'flex-start' }}
             onClick={() => { findings.forEach(comment); toast(`${findings.length} segnalazioni aggiunte ai commenti`) }}>
             <MessageSquarePlus size={13} /> Aggiungi tutte ai commenti</button>}
+          {state.scope === 'branch' && <button className="btn sm ghost" style={{ alignSelf: 'flex-start' }}
+            title="Pubblica la revisione come commenti sulla pull request aperta di questo ramo su GitHub" onClick={async () => {
+              if (!confirm(`Pubblicare questa revisione (${findings.length} segnalazioni) sulla pull request del ramo ${state.branch} su GitHub? Sarà visibile a chi può vedere il repository.`)) return
+              try { const res = await api.post(`/api/chats/${chatId}/review/publish`); toast(`Revisione pubblicata sulla PR #${res.number}`); if (res.url) window.open(res.url, '_blank', 'noopener,noreferrer') }
+              catch (e) { toast(e.message, 'error') }
+            }}><GitPullRequest size={13} /> Pubblica sulla PR</button>}
         </>}
       </>}
     </div>
@@ -344,6 +352,7 @@ function GitView({ chatId, tick, running, onReview }) {
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [pr, setPr] = useState(null)
+  const [githubReview, setGithubReview] = useState(false)
   const load = useCallback(() => {
     if (!chatId) return
     api.get(`/api/chats/${chatId}/git`).then(setState).catch((e) => setState({ error: e.message }))
@@ -422,6 +431,12 @@ function GitView({ chatId, tick, running, onReview }) {
         {pr && <PullRequestDialog chatId={chatId} info={pr} onClose={() => setPr(null)} />}
       </div>}
       {(files.length > 0 || state.commits?.length > 0) && <ReviewCard chatId={chatId} tick={tick} running={running} />}
+      {state.remotes?.some(({ web }) => web?.startsWith('https://github.com/')) && <div className="act-toolbar">
+        <button className="btn sm ghost" onClick={() => setGithubReview(true)}>
+          <GitPullRequest size={14} /> Rivedi pull request GitHub
+        </button>
+        {githubReview && <GitHubReviewDialog chatId={chatId} onClose={() => setGithubReview(false)} />}
+      </div>}
       {files.length === 0 ? <div className="tiny muted git-clean"><Check size={13} /> Nessuna modifica da registrare.</div> : <>
         {files.map((f) => {
           const K = GIT_KIND[f.status] || GIT_KIND.modified
@@ -529,7 +544,7 @@ function numberDiff(text) {
   })
 }
 
-function Diff({ text, path }) {
+export function Diff({ text, path }) {
   const comments = useContext(DiffComments)
   const [draft, setDraft] = useState(null)
   const rows = useMemo(() => numberDiff(text), [text])
@@ -673,9 +688,11 @@ function ChangesView({ changes, chatId, running, onRestored }) {
 }
 
 /* ------------------------------------------------------------------ pannello */
-function SourcesView({ chatId, sources, filtered, onShowAll, onDocument }) {
+function SourcesView({ chatId, sources, research, filtered, onShowAll, onDocument }) {
   const { nav } = useApp()
   const [recall, setRecall] = useState(null)
+  const [view, setView] = useState('sources')
+  const [excerpt, setExcerpt] = useState(null)
   const memories = sources.filter((source) => source.kind === 'memory').map((source) => source.ref).join(',')
   useEffect(() => {
     if (!chatId || !memories) return
@@ -689,14 +706,23 @@ function SourcesView({ chatId, sources, filtered, onShowAll, onDocument }) {
     const scope = detail.project_id ? `/${encodeURIComponent(detail.project_id)}` : ''
     nav(`/memory${scope}?ricordo=${encodeURIComponent(detail.id)}`)
   }
-  if (!sources.length) return <div className="act-empty"><BookOpen size={25} /><div>Nessuna fonte raccolta.</div></div>
+  const showResearch = research.length > 0 && (view === 'research' || !sources.length)
+  if (!sources.length && !research.length) return <div className="act-empty"><BookOpen size={25} /><div>Nessuna fonte raccolta.</div></div>
   return (
     <div className="act-sources">
       {filtered && <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-        <span className="tiny muted">Fonti di questa risposta</span>
+        <span className="tiny muted">Questa risposta</span>
         <button className="btn sm ghost" onClick={onShowAll}>Tutta la chat</button>
       </div>}
-      {sources.map((item) => {
+      {sources.length > 0 && research.length > 0 && <div className="act-tabs act-source-tabs" role="group" aria-label="Vista delle fonti">
+        <button className={showResearch ? '' : 'on'} aria-pressed={!showResearch} onClick={() => setView('sources')}>
+          Fonti <span className="act-n">{sources.length}</span>
+        </button>
+        <button className={showResearch ? 'on' : ''} aria-pressed={showResearch} onClick={() => setView('research')}>
+          Ricerche web <span className="act-n">{research.length}</span>
+        </button>
+      </div>}
+      {showResearch ? <WebResearchHistory operations={research} onExcerpt={setExcerpt} /> : sources.map((item) => {
         if (item.kind === 'memory') {
           const detail = recall?.[item.ref]
           return <div className="act-source" key={item.ref}>
@@ -730,12 +756,16 @@ function SourcesView({ chatId, sources, filtered, onShowAll, onDocument }) {
           <div className="row tiny muted"><Globe size={12} /> <span className="grow ellipsis">{item.host}</span>
             <span className={`badge ${item.kind === 'read' ? 'green' : ''}`}>{item.kind === 'read' ? 'Pagina letta' : 'Risultato'}</span>
           </div>
-          <a className="act-source-link" href={item.url} target="_blank" rel="noopener noreferrer" title={item.url}>
-            <span>{item.title}</span><ExternalLink size={13} />
-          </a>
+          <WebSourceLink source={item} />
           {item.snippet && <div className="tiny muted act-source-preview">{item.snippet}</div>}
+          {item.excerpt && <button className="btn sm ghost" onClick={() => setExcerpt(item)}>Leggi estratto</button>}
         </div>
       })}
+      {excerpt && <Modal title={excerpt.title || excerpt.host} onClose={() => setExcerpt(null)} width={690}
+        footer={<button className="btn primary" onClick={() => setExcerpt(null)}>Chiudi</button>}>
+        <WebSourceLink source={{ ...excerpt, title: excerpt.url }} />
+        <div className="document-excerpt">{excerpt.excerpt}</div>
+      </Modal>}
     </div>
   )
 }
@@ -765,7 +795,7 @@ export function DocumentSourceDialog({ source, chatId, onClose, onOpenFile }) {
   </Modal>
 }
 
-export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab, onClose, sources, filtered, onShowAll, onDocument, onReview }) {
+export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab, onClose, sources, research, filtered, onShowAll, onDocument, onReview }) {
   const [changes, setChanges] = useState(null)
   const [restoreTick, setRestoreTick] = useState(0)
   const revision = tick + restoreTick
@@ -801,7 +831,8 @@ export default function ActivityPanel({ chatId, plan, running, tick, tab, setTab
         {tab === 'changes' && <ChangesView chatId={chatId} changes={chatId ? changes : []} running={running}
           onRestored={() => setRestoreTick((n) => n + 1)} />}
         {tab === 'git' && <GitView chatId={chatId} tick={revision} running={running} onReview={onReview} />}
-        {tab === 'sources' && <SourcesView chatId={chatId} sources={sources} filtered={filtered} onShowAll={onShowAll} onDocument={onDocument} />}
+        {tab === 'sources' && <SourcesView key={chatId} chatId={chatId} sources={sources} research={research}
+          filtered={filtered} onShowAll={onShowAll} onDocument={onDocument} />}
       </div>
       </DiffComments.Provider>
     </div>

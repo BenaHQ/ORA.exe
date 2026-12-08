@@ -418,6 +418,89 @@ def create_pull_request(root: Path, title: str, body: str = "", draft: bool = Fa
     raise GitError(f"GitHub ha rifiutato la pull request: {detail.get('message') or r.status_code} {errors}".strip())
 
 
+def _github_api(method: str, path: str, body: dict | None = None) -> tuple[int, object]:
+    """Chiama l'API di GitHub con gh (che ha già le credenziali) o con GH_TOKEN/GITHUB_TOKEN."""
+    import json
+    gh = _gh_command()
+    if gh:
+        args = [*gh, "api", "-X", method, path, "-H", "Accept: application/vnd.github+json", "--include"]
+        if body is not None:
+            args += ["--input", "-"]
+        try:
+            done = subprocess.run(args, input=json.dumps(body).encode() if body is not None else None, capture_output=True,
+                                  timeout=NETWORK_TIMEOUT, creationflags=CREATE_NO_WINDOW)
+        except subprocess.TimeoutExpired as e:
+            raise GitError("GitHub non ha risposto in tempo.") from e
+        out = done.stdout.decode("utf-8", "replace")
+        head, _, payload = out.partition("\r\n\r\n") if "\r\n\r\n" in out else out.partition("\n\n")
+        match = re.match(r"HTTP/\S+ (\d+)", head)
+        if not match:
+            raise GitError(done.stderr.decode("utf-8", "replace").strip() or "gh api non riuscito")
+        try:
+            return int(match.group(1)), json.loads(payload or "null")
+        except ValueError:
+            return int(match.group(1)), None
+    token = _github_token()
+    if not token:
+        raise GitError("Serve GitHub CLI collegata (gh auth login) o la variabile GH_TOKEN.")
+    import httpx
+    try:
+        with httpx.Client(timeout=NETWORK_TIMEOUT, transport=_HTTP_TRANSPORT) as c:
+            r = c.request(method, f"https://api.github.com/{path.lstrip('/')}", json=body,
+                          headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+                                   "X-GitHub-Api-Version": "2022-11-28"})
+    except httpx.HTTPError as e:
+        raise GitError(f"GitHub non raggiungibile: {e}") from e
+    try:
+        return r.status_code, r.json()
+    except ValueError:
+        return r.status_code, None
+
+
+def publish_review(root: Path, summary: str, findings: list[dict]) -> dict:
+    """Pubblica le segnalazioni come revisione (solo commenti) sulla pull request aperta del ramo, come fa Codex."""
+    info = pull_request_url(root)
+    if info["kind"] != "github":
+        raise GitError("La pubblicazione delle revisioni è disponibile solo per GitHub.")
+    owner_repo = urllib.parse.urlparse(info["web"]).path.strip("/")
+    owner = owner_repo.split("/")[0]
+    query = urllib.parse.urlencode({"head": f"{owner}:{info['branch']}", "state": "open"})
+    status_code, pulls = _github_api("GET", f"repos/{owner_repo}/pulls?{query}")
+    if status_code != 200 or not isinstance(pulls, list):
+        raise GitError(f"Non riesco a leggere le pull request ({status_code}).")
+    if not pulls:
+        raise GitError("Non c'è una pull request aperta per questo ramo: creala prima.")
+    pr = pulls[0]
+    # Commenti in linea solo dove la riga è nel diff della PR; il resto va nel testo della revisione.
+    status_code, files = _github_api("GET", f"repos/{owner_repo}/pulls/{pr['number']}/files?per_page=100")
+    in_diff: dict[str, set[int]] = {}
+    for f in files if isinstance(files, list) else []:
+        lines, n = set(), 0
+        for row in (f.get("patch") or "").splitlines():
+            h = re.match(r"@@ -\d+(?:,\d+)? \+(\d+)", row)
+            if h:
+                n = int(h.group(1))
+            elif not row.startswith("-"):
+                lines.add(n)
+                n += 1
+        in_diff[f.get("filename", "")] = lines
+    inline, other = [], []
+    for f in findings:
+        text = f"**{f.get('severity', 'media')}** · {f.get('text', '')}"
+        if f.get("line") in in_diff.get(f.get("path", ""), set()):
+            inline.append({"path": f["path"], "line": int(f["line"]), "side": "RIGHT", "body": text})
+        else:
+            other.append(f"- `{f.get('path')}:{f.get('line')}` {text}")
+    body = "\n\n".join(x for x in ((summary or "").strip(), "\n".join(other)) if x) or "Nessun problema trovato."
+    body += "\n\n_Revisione generata con il modello locale in Lumen Studio._"
+    status_code, res = _github_api("POST", f"repos/{owner_repo}/pulls/{pr['number']}/reviews",
+                                   {"event": "COMMENT", "body": body, "comments": inline})
+    if status_code not in (200, 201):
+        message = res.get("message") if isinstance(res, dict) else status_code
+        raise GitError(f"GitHub ha rifiutato la revisione: {message}")
+    return {"url": (res or {}).get("html_url") or pr.get("html_url"), "number": pr["number"], "inline": len(inline), "general": len(other)}
+
+
 def init(root: Path) -> dict:
     root.mkdir(parents=True, exist_ok=True)
     if _repo(root):

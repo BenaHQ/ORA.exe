@@ -20,16 +20,16 @@ from urllib.parse import quote
 from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, StrictInt, ValidationError
 from sse_starlette.sse import AppStatus, EventSourceResponse
 
 from . import chat as chatmod
 from . import chat_archive, chat_package
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import auto_review, dataset_gen, finetune, git_panel, model_comparison, open_with, plugins, project_instructions, schedules, semantic_index, terminal, worktrees
+from . import auto_review, dataset_gen, finetune, git_panel, github_review, model_comparison, open_with, plugins, project_instructions, remote_artifacts, remote_jobs, schedules, semantic_index, terminal, worktrees
 from .browser import browser
 from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
-from . import engine_updates, strata
+from . import embeddings, engine_updates, media_clips, strata
 from .engines import CREATE_NO_WINDOW, manager
 from .mcp_client import mcp_manager
 
@@ -304,6 +304,29 @@ async def engine_preview(body: dict = Body(...)):
     return {"command": engines.preview(engine, model, body.get("params") or {})}
 
 
+class StrataTuningRequest(BaseModel):
+    params: dict
+    model_id: str | None = None
+
+
+@app.post("/api/engine/strata-plan")
+async def strata_tuning_plan(body: StrataTuningRequest):
+    try:
+        model = await asyncio.to_thread(engines.get_model, "strata", body.model_id) if body.model_id else None
+        if body.model_id and model is None:
+            raise HTTPException(404, "Modello non trovato.")
+        if model and model.get("load_error"):
+            raise ValueError(model["load_error"])
+        command = engines.command_for("strata", model, body.params)
+        result = await asyncio.to_thread(strata.plan, command[0], command[1:])
+        details = strata.tuning_plan(result)
+        if model and model.get("name"):
+            details["model"] = model["name"]
+        return details
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise HTTPException(400, str(error)) from error
+
+
 @app.get("/api/profiles/{model_id}")
 async def get_profile(model_id: str, engine: str = "llamacpp"):
     if engine not in engines.ENGINES:
@@ -527,6 +550,27 @@ async def hub_card(repo: str):
 async def hub_download(body: dict = Body(...)):
     try:
         return models_hub.downloads.start(body.get("repo"), body.get("files"))
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from error
+
+
+def _ple_download() -> dict | None:
+    files = [strata.PLE_FILES["q8"]]
+    return next((d for d in models_hub.downloads.list() if d["repo"] == strata.PLE_REPO and d["files"] == files), None)
+
+
+@app.get("/api/strata/ple-table")
+async def strata_ple_table():
+    """The Q8_0 n-gram table of Qwen4: where it is, or how its download is going."""
+    path = await asyncio.to_thread(strata.ple_table_path, "q8")
+    return {"present": bool(path), "path": str(path) if path else None, "size": strata.PLE_SIZES["q8"],
+            "download": _ple_download()}
+
+
+@app.post("/api/strata/ple-table/download")
+async def strata_ple_table_download():
+    try:
+        return models_hub.downloads.start(strata.PLE_REPO, [strata.PLE_FILES["q8"]])
     except ValueError as error:
         raise HTTPException(400, str(error)) from error
 
@@ -1066,9 +1110,182 @@ async def chat_review_run(cid: str, body: dict = Body(default={})):
     return await auto_review.run_now(cid, _chat_root(cid), str(body.get("scope") or "changes"))
 
 
+@app.post("/api/chats/{cid}/review/publish")
+async def chat_review_publish(cid: str):
+    review = auto_review.get(cid)
+    if review.get("status") != "done":
+        raise HTTPException(400, "Fai prima una revisione.")
+    return await _git_call(git_panel.publish_review, _chat_root(cid), review.get("summary") or "", review.get("findings") or [])
+
+
 @app.put("/api/chats/{cid}/review")
 async def chat_review_settings(cid: str, body: dict = Body(...)):
     return auto_review.set_auto(cid, bool(body.get("auto")))
+
+
+class GitHubReviewRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=400)
+
+
+class GitHubReviewPublication(BaseModel):
+    draft_id: str = Field(pattern=r"^[a-f0-9]{16}$")
+    indices: list[StrictInt] = Field(min_length=1, max_length=30)
+
+
+@app.get("/api/chats/{cid}/git/github-review")
+async def chat_github_review_state(cid: str):
+    _chat_root(cid)
+    return JSONResponse(github_review.get(cid), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/chats/{cid}/git/github-review")
+async def chat_github_review_run(cid: str, body: GitHubReviewRequest):
+    root = _chat_root(cid)
+    try:
+        return await github_review.review(cid, root, body.url)
+    except git_panel.GitError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.post("/api/chats/{cid}/git/github-review/publish")
+async def chat_github_review_publish(cid: str, body: GitHubReviewPublication):
+    root = _chat_root(cid)
+    try:
+        return await github_review.publish(cid, root, body.draft_id, body.indices)
+    except git_panel.GitError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+def _remote_loopback(request: Request) -> None:
+    if request.client is None or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, "Le attività remote sono disponibili via tunnel SSH.")
+
+
+def _remote_chat(cid: str, request: Request) -> None:
+    _remote_loopback(request)
+    if db.row("SELECT 1 FROM chats WHERE id=?", (cid,)) is None:
+        raise HTTPException(404, "Chat non trovata.")
+
+
+def _remote_invoke(fn, *args):
+    try:
+        return fn(*args)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except (ValueError, OSError, chatmod.BusyChat) as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/remote-worker")
+async def remote_worker_info(request: Request):
+    _remote_loopback(request)
+    return remote_jobs.describe()
+
+
+@app.get("/api/remote-worker/catalog")
+async def remote_worker_catalog(request: Request):
+    _remote_loopback(request)
+    local, strata_models = await asyncio.gather(local_models(), local_strata_models(), return_exceptions=True)
+    return remote_jobs.catalog(local if isinstance(local, list) else [], strata_models if isinstance(strata_models, list) else [])
+
+
+@app.put("/api/remote-worker/jobs/{job_id}")
+async def remote_worker_submit(job_id: str, body: remote_jobs.Work, request: Request):
+    _remote_loopback(request)
+    return _remote_invoke(remote_jobs.worker_submit, job_id, body)
+
+
+@app.get("/api/remote-worker/jobs/{job_id}")
+async def remote_worker_status(job_id: str, request: Request):
+    _remote_loopback(request)
+    return _remote_invoke(remote_jobs.worker_status, job_id)
+
+
+@app.post("/api/remote-worker/jobs/{job_id}")
+async def remote_worker_action(job_id: str, body: remote_jobs.Interaction, request: Request):
+    _remote_loopback(request)
+    return _remote_invoke(remote_jobs.worker_action, job_id, body)
+
+
+@app.get("/api/remote-worker/jobs/{job_id}/artifacts")
+async def remote_worker_artifacts(job_id: str, request: Request):
+    _remote_loopback(request)
+    return await asyncio.to_thread(_remote_invoke, remote_artifacts.worker_list, job_id, _chat_workspace(job_id))
+
+
+@app.get("/api/remote-worker/jobs/{job_id}/artifacts/{change_id}")
+async def remote_worker_artifact_view(job_id: str, change_id: str, request: Request):
+    _remote_loopback(request)
+    return await asyncio.to_thread(_remote_invoke, remote_artifacts.worker_detail, job_id, _chat_workspace(job_id), change_id)
+
+
+@app.get("/api/remote-worker/jobs/{job_id}/artifacts/{change_id}/content")
+async def remote_worker_artifact_content(job_id: str, change_id: str, request: Request):
+    _remote_loopback(request)
+    content, _ = await asyncio.to_thread(_remote_invoke, remote_artifacts.worker_bytes, job_id,
+                                          _chat_workspace(job_id), change_id)
+    return Response(content, media_type="application/octet-stream", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/chats/{cid}/remote-jobs")
+async def chat_remote_jobs(cid: str, request: Request):
+    _remote_chat(cid, request)
+    return remote_jobs.local_jobs(cid)
+
+
+@app.post("/api/chats/{cid}/remote-jobs/connect")
+async def chat_remote_connect(cid: str, body: remote_jobs.Target, request: Request):
+    _remote_chat(cid, request)
+    return await asyncio.to_thread(_remote_invoke, remote_jobs.discover, body)
+
+
+@app.put("/api/chats/{cid}/remote-jobs/{job_id}")
+async def chat_remote_launch(cid: str, job_id: str, body: remote_jobs.Submission, request: Request):
+    _remote_chat(cid, request)
+    _remote_invoke(remote_jobs.local_save, cid, job_id, body)
+    return await asyncio.to_thread(_remote_invoke, remote_jobs.remote_call, cid, job_id, "submit")
+
+
+@app.get("/api/chats/{cid}/remote-jobs/{job_id}")
+async def chat_remote_status(cid: str, job_id: str, request: Request):
+    _remote_chat(cid, request)
+    return await asyncio.to_thread(_remote_invoke, remote_jobs.remote_call, cid, job_id, "refresh")
+
+
+@app.post("/api/chats/{cid}/remote-jobs/{job_id}")
+async def chat_remote_action(cid: str, job_id: str, body: remote_jobs.Interaction, request: Request):
+    _remote_chat(cid, request)
+    mode = "submit" if body.action == "resume" and _remote_invoke(remote_jobs.needs_submission, cid, job_id) else "action"
+    return await asyncio.to_thread(_remote_invoke, remote_jobs.remote_call, cid, job_id, mode, body)
+
+
+@app.get("/api/chats/{cid}/remote-jobs/{job_id}/artifacts")
+async def chat_remote_artifacts(cid: str, job_id: str, request: Request):
+    _remote_chat(cid, request)
+    return await asyncio.to_thread(_remote_invoke, remote_artifacts.list_files, cid, job_id)
+
+
+@app.get("/api/chats/{cid}/remote-jobs/{job_id}/artifacts/{change_id}")
+async def chat_remote_artifact_view(cid: str, job_id: str, change_id: str, request: Request):
+    _remote_chat(cid, request)
+    return await asyncio.to_thread(_remote_invoke, remote_artifacts.detail, cid, job_id, change_id)
+
+
+@app.get("/api/chats/{cid}/remote-jobs/{job_id}/artifacts/{change_id}/download")
+async def chat_remote_artifact_download(cid: str, job_id: str, change_id: str, request: Request):
+    _remote_chat(cid, request)
+    path, content, _ = await asyncio.to_thread(_remote_invoke, remote_artifacts.download, cid, job_id, change_id)
+    return Response(content, media_type="application/octet-stream", headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(path.name, safe='')}",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@app.post("/api/chats/{cid}/remote-jobs/{job_id}/artifacts/{change_id}/import")
+async def chat_remote_artifact_import(cid: str, job_id: str, change_id: str, request: Request):
+    _remote_chat(cid, request)
+    return await asyncio.to_thread(_remote_invoke, remote_artifacts.import_file, cid, job_id, change_id, _chat_workspace(cid))
 
 
 @app.post("/api/chats/{cid}/git/init")
@@ -1547,9 +1764,42 @@ async def delete_document(did: str):
 
 
 @app.get("/api/documents/search")
-async def search_documents(q: str, project_id: str | None = None, mode: Literal["hybrid", "lexical"] = "hybrid"):
-    return await asyncio.to_thread(rag.search, q, project_id, k=8, all_projects=not project_id,
-                                   lexical_only=mode == "lexical")
+async def search_documents(q: str, project_id: str | None = None, mode: Literal["hybrid", "lexical"] = "hybrid",
+                           media: semantic_index.MediaFilter = "all", report: bool = False):
+    result = await asyncio.to_thread(rag.search_report, q, project_id, k=8, all_projects=not project_id,
+                                     lexical_only=mode == "lexical", media=media)
+    return result if report else result["hits"]
+
+
+@app.post("/api/documents/search/image")
+async def search_documents_image(file: UploadFile = File(...), project_id: str | None = None,
+                                 media: semantic_index.MediaFilter = "all"):
+    try:
+        data = await file.read(embeddings.MAX_IMAGE_BYTES + 1)
+        item = await asyncio.to_thread(embeddings.image_input, data)
+        return await asyncio.to_thread(rag.search_report, item, project_id, k=8, all_projects=not project_id, media=media)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    finally:
+        await file.close()
+
+
+@app.post("/api/documents/search/clip")
+async def search_documents_clip(file: UploadFile = File(...), project_id: str | None = None,
+                                media: semantic_index.MediaFilter = "all", track: media_clips.ReferenceTrack = "visual",
+                                start_ms: int = Query(0, ge=0, lt=media_clips.MAX_DURATION_MS),
+                                duration_ms: int = Query(8000, ge=1000, le=media_clips.AUDIO_WINDOW_MS)):
+    try:
+        if file.size is not None and file.size > media_clips.MAX_REFERENCE_BYTES:
+            raise HTTPException(413, "Il file di riferimento supera 64 MiB.")
+        item, interval = await asyncio.to_thread(media_clips.reference_part, file.file, file.filename or "",
+                                                 start_ms, duration_ms, track)
+        result = await asyncio.to_thread(rag.search_report, item, project_id, k=8, all_projects=not project_id, media=media)
+        return {**result, "query_clip": interval}
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    finally:
+        await file.close()
 
 
 @app.get("/api/documents/semantic")

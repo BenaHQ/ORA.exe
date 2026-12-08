@@ -179,3 +179,40 @@ class GitPanel(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PublishReview(unittest.TestCase):
+    def test_inline_where_line_in_pr_diff(self):
+        info = {"kind": "github", "web": "https://github.com/utente/progetto", "branch": "funzione", "base": "main"}
+        sent = []
+
+        def api(request):
+            path = request.url.path
+            if path.endswith("/pulls") and request.method == "GET":
+                self.assertEqual(request.url.params["head"], "utente:funzione")
+                return httpx.Response(200, json=[{"number": 9, "html_url": "https://github.com/utente/progetto/pull/9"}])
+            if path.endswith("/pulls/9/files"):
+                return httpx.Response(200, json=[{"filename": "a.py", "patch": "@@ -1,2 +1,3 @@\n x = 1\n-y = 2\n+y = 3\n+z = 4"}])
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, json={"html_url": "https://github.com/utente/progetto/pull/9#review"})
+
+        findings = [{"path": "a.py", "line": 3, "severity": "alta", "text": "z non usata"},
+                    {"path": "a.py", "line": 40, "severity": "bassa", "text": "fuori dal diff"}]
+        with patch.object(git_panel, "pull_request_url", return_value=info), patch.object(git_panel, "_gh_command", return_value=None), \
+                patch.dict("os.environ", {"GH_TOKEN": "t"}), patch.object(git_panel, "_HTTP_TRANSPORT", httpx.MockTransport(api)):
+            res = git_panel.publish_review(Path("."), "Riassunto", findings)
+        self.assertEqual((res["number"], res["inline"], res["general"]), (9, 1, 1))
+        self.assertEqual(sent[0]["event"], "COMMENT")
+        self.assertEqual(sent[0]["comments"], [{"path": "a.py", "line": 3, "side": "RIGHT", "body": "**alta** · z non usata"}])
+        self.assertIn("`a.py:40`", sent[0]["body"])
+        self.assertIn("Riassunto", sent[0]["body"])
+
+    def test_needs_open_pr_and_credentials(self):
+        info = {"kind": "github", "web": "https://github.com/u/p", "branch": "f", "base": "main"}
+        with patch.object(git_panel, "pull_request_url", return_value=info), patch.object(git_panel, "_gh_command", return_value=None):
+            with patch.dict("os.environ", {"GH_TOKEN": "", "GITHUB_TOKEN": ""}), self.assertRaisesRegex(git_panel.GitError, "GH_TOKEN"):
+                git_panel.publish_review(Path("."), "", [])
+            with patch.dict("os.environ", {"GH_TOKEN": "t"}), patch.object(
+                    git_panel, "_HTTP_TRANSPORT", httpx.MockTransport(lambda r: httpx.Response(200, json=[]))), \
+                    self.assertRaisesRegex(git_panel.GitError, "creala prima"):
+                git_panel.publish_review(Path("."), "", [])
