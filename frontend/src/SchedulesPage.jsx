@@ -4,7 +4,7 @@ import { useApp } from './store'
 import { api, timeAgo } from './api'
 import { Field, Loading, Modal, ProviderIcon, Seg, Switch } from './ui'
 import { PERMISSION_MODES } from './Composer'
-import { engineLabel, isChatModel, localSelection, localValue } from './localModels'
+import { engineLabel, findLocalModel, isChatModel, localSelection, localValue } from './localModels'
 import { apiSelection } from './endpoints'
 
 const DAYS = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom']
@@ -38,11 +38,12 @@ export function describeSchedule(s) {
 
 /* Elenco piatto dei modelli selezionabili, con il valore delle opzioni da salvare. */
 function useModelChoices() {
-  const { models, strataModels, endpoints, providers } = useApp()
+  const { models, strataModels, extensaModels, endpoints, providers } = useApp()
   return useMemo(() => {
     const out = []
     for (const m of models.filter(isChatModel)) out.push({ key: localValue('llamacpp', m.id), group: 'Locale · llama.cpp', label: m.name, icon: 'local', patch: { model: localValue('llamacpp', m.id) } })
     for (const m of strataModels) out.push({ key: localValue('strata', m.id), group: 'Locale · Strata', label: m.name, icon: 'local', patch: { model: localValue('strata', m.id) } })
+    for (const m of extensaModels) out.push({ key: localValue('extensa', m.id), group: 'Locale · Extensa', label: m.name, icon: 'local', patch: { model: localValue('extensa', m.id) } })
     for (const e of endpoints) for (const id of e.models) out.push({ key: `api:${e.id}:${id}`, group: `API · ${e.name}`, label: id, icon: 'api', patch: { model: `api:${e.id}:${id}` } })
     for (const p of providers.filter((x) => x.installed)) {
       const entries = p.models?.length ? p.models : [{ id: '', label: 'Predefinito', efforts: [] }]
@@ -51,7 +52,7 @@ function useModelChoices() {
       }
     }
     return out
-  }, [models, strataModels, endpoints, providers])
+  }, [models, strataModels, extensaModels, endpoints, providers])
 }
 
 function choiceKey(options) {
@@ -66,8 +67,7 @@ export function useModelLabel() {
     const m = options?.model || ''
     const local = localSelection(m)
     if (local) {
-      const list = local.engine === 'strata' ? app.strataModels : app.models
-      return `${list.find((x) => x.id === local.modelId)?.name || local.modelId} · ${engineLabel(local.engine)}`
+      return `${findLocalModel(app, local)?.name || local.modelId} · ${engineLabel(local.engine)}`
     }
     const remote = apiSelection(m, app.endpoints)
     if (remote) return `${remote.endpoint?.name || 'API'} · ${remote.modelId}`
@@ -77,7 +77,7 @@ export function useModelLabel() {
       return entry ? `${p.name} · ${entry.label}` : p?.name || m
     }
     return 'Modello non scelto'
-  }, [app.models, app.strataModels, app.endpoints, app.providers])
+  }, [app])
 }
 
 function iconFor(model) {

@@ -1,4 +1,4 @@
-"""Traduzione dei messaggi e degli stream nativi Anthropic e Gemini."""
+"""Traduzione dei messaggi e degli stream nativi Anthropic, Gemini e Ollama."""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,7 @@ from typing import Any
 from urllib.parse import quote
 
 from . import db
+from .conversation_context import TOOL_HISTORY_RULE, tool_reference
 
 
 class ProtocolError(RuntimeError):
@@ -48,6 +49,8 @@ def _conversation(messages: list[dict], protocol: str) -> tuple[str, list[dict]]
     model_role = "assistant" if protocol == "anthropic" else "model"
     key = "content" if protocol == "anthropic" else "parts"
     calls: dict[str, dict] = {}
+    portable_calls: dict[str, dict] = {}
+    converted = False
 
     def append(role: str, parts: list[dict]) -> None:
         if not parts:
@@ -62,6 +65,8 @@ def _conversation(messages: list[dict], protocol: str) -> tuple[str, list[dict]]
         if role == "system":
             system.append(msg["content"])
         elif role == "user":
+            calls.clear()
+            portable_calls.clear()
             append("user", _content(msg, protocol))
         elif role == "assistant":
             wire = msg.get("_native") or {}
@@ -69,10 +74,12 @@ def _conversation(messages: list[dict], protocol: str) -> tuple[str, list[dict]]
             raw_calls = _native_calls(parts, protocol)
             ids = [tool["id"] for tool in msg.get("tool_calls", [])]
             calls.clear()
+            portable_calls.clear()
             if parts and wire.get("calls") == ids and len(raw_calls) == len(ids):
                 calls.update(zip(ids, raw_calls))
                 append(model_role, parts)
             else:
+                portable_calls.update((tool["id"], tool.get("function") or {}) for tool in msg.get("tool_calls", []))
                 append(model_role, _content(msg, protocol))
         elif role == "tool":
             call = calls.get(msg["tool_call_id"])
@@ -87,15 +94,68 @@ def _conversation(messages: list[dict], protocol: str) -> tuple[str, list[dict]]
                     result["id"] = call["id"]
                 append("user", [{"functionResponse": result}])
             else:
-                name = msg.get("name") or "strumento"
-                append(model_role, _content({"content": f"[Risultato precedente di {name}]\n{text}"}, protocol))
+                converted = True
+                reference = tool_reference(msg, portable_calls.get(msg["tool_call_id"]))
+                append("user", _content({"content": reference}, protocol))
     # Un turno interrotto può lasciare anche più messaggi utente consecutivi.
     # I provider nativi completano un turno utente e non accettano il prefill del modello.
     if out and out[0]["role"] != "user":
         out.insert(0, {"role": "user", key: _content({"content": "[Inizio della cronologia disponibile.]"}, protocol)})
     if not out or out[-1]["role"] != "user":
         append("user", _content({"content": "Continua la conversazione."}, protocol))
-    return "\n\n".join(system), out
+    return "\n\n".join([*system, TOOL_HISTORY_RULE] if converted and TOOL_HISTORY_RULE not in system else system), out
+
+
+def _ollama_conversation(messages: list[dict]) -> list[dict]:
+    result: list[dict] = []
+    calls: dict[str, dict] = {}
+    portable_calls: dict[str, dict] = {}
+    converted = False
+    for msg in messages:
+        role = msg["role"]
+        if role == "tool":
+            call_id = msg["tool_call_id"]
+            if call := calls.get(call_id):
+                item = {"role": "tool", "tool_name": call["function"]["name"],
+                        "content": msg.get("content") or "Nessun output."}
+                if call.get("id"):
+                    item["tool_call_id"] = call["id"]
+                result.append(item)
+            else:
+                converted = True
+                result.append({"role": "user", "content": tool_reference(msg, portable_calls.get(call_id))})
+            continue
+        if role in {"user", "assistant"}:
+            calls.clear()
+            portable_calls.clear()
+        if role == "assistant":
+            native = msg.get("_native") or {}
+            parts = native.get("parts") or []
+            ids = [tool["id"] for tool in msg.get("tool_calls", [])]
+            wire = parts[0] if parts and parts[0].get("role") == "assistant" else {}
+            raw_calls = wire.get("tool_calls") or []
+            if wire and native.get("calls") == ids and len(raw_calls) == len(ids):
+                calls.update(zip(ids, raw_calls, strict=True))
+                result.append(wire)
+                continue
+            portable_calls.update((tool["id"], tool.get("function") or {}) for tool in msg.get("tool_calls", []))
+        content = msg.get("content") or ""
+        blocks = _content(msg, "ollama") if isinstance(content, list) else []
+        if isinstance(content, list):
+            content = "\n\n".join(block["text"] for block in blocks if "text" in block)
+        images = [block["inlineData"]["data"] for block in blocks if "inlineData" in block]
+        if content or images:
+            item = {"role": role, "content": content}
+            if images:
+                item["images"] = images
+            result.append(item)
+    if converted:
+        system = next((message for message in result if message["role"] == "system"), None)
+        if system is None:
+            result.insert(0, {"role": "system", "content": TOOL_HISTORY_RULE})
+        elif TOOL_HISTORY_RULE not in system["content"]:
+            system["content"] += "\n\n" + TOOL_HISTORY_RULE
+    return result
 
 
 def request(protocol: str, base_url: str, payload: dict, max_tokens: int) -> tuple[str, dict]:
@@ -103,6 +163,20 @@ def request(protocol: str, base_url: str, payload: dict, max_tokens: int) -> tup
     stream = payload.get("stream", False)
     if protocol == "openai":
         return f"{base_url}/chat/completions", payload
+    if protocol == "ollama":
+        body = {"model": model, "messages": _ollama_conversation(payload["messages"]), "stream": stream}
+        options = {}
+        if payload.get("ollama_context"):
+            options["num_ctx"] = payload["ollama_context"]
+        if max_tokens:
+            options["num_predict"] = max_tokens
+        if options:
+            body["options"] = options
+        if payload.get("tools"):
+            body["tools"] = payload["tools"]
+        if "think" in payload:
+            body["think"] = payload["think"]
+        return f"{base_url}/chat", body
     system, messages = _conversation(payload["messages"], protocol)
     tools = [spec["function"] for spec in payload.get("tools") or []]
     if protocol == "anthropic":
@@ -127,6 +201,8 @@ def request(protocol: str, base_url: str, payload: dict, max_tokens: int) -> tup
 
 
 def summary(protocol: str, data: dict) -> str:
+    if protocol == "ollama":
+        return data["message"]["content"].strip()
     if protocol == "anthropic":
         content = data["content"]
         return "".join(p["text"] for p in content if p.get("type") == "text").strip()
@@ -143,6 +219,56 @@ def _delta(**parts) -> dict:
 def _tool(index: int, tool_id: str, name: str, args: dict) -> dict:
     return _delta(tool_calls=[{"index": index, "id": tool_id,
                                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}])
+
+
+async def ollama_events(events: AsyncIterator[dict]) -> AsyncIterator[dict]:
+    text, thoughts, calls = [], [], []
+    async for event in events:
+        message = event.get("message") or {}
+        if message.get("content"):
+            text.append(message["content"])
+            yield _delta(content=message["content"])
+        if message.get("thinking"):
+            thoughts.append(message["thinking"])
+            yield _delta(reasoning_content=message["thinking"])
+        calls.extend(message.get("tool_calls") or [])
+        if event.get("done") is not True:
+            continue
+
+        wire = {"role": "assistant", "content": "".join(text)}
+        if thoughts:
+            wire["thinking"] = "".join(thoughts)
+        if event.get("done_reason") == "length":
+            if not wire["content"].strip():
+                raise ProtocolError("Ollama ha raggiunto il limite di token prima di produrre una risposta.")
+        elif calls:
+            native_calls = []
+            for index, call in enumerate(calls):
+                function = call["function"]
+                name, arguments = function.get("name"), function.get("arguments")
+                if not isinstance(name, str) or not name or not isinstance(arguments, dict):
+                    raise ProtocolError("Ollama ha restituito una chiamata a uno strumento incompleta.")
+                native_call = {"function": {"index": function.get("index", index), "name": name, "arguments": arguments}}
+                if isinstance(call.get("id"), str) and call["id"]:
+                    native_call["id"] = call["id"]
+                native_calls.append(native_call)
+            wire["tool_calls"] = native_calls
+            for index, call in enumerate(native_calls):
+                function = call["function"]
+                yield _tool(index, f"call_{db.new_id()}", function["name"], function["arguments"])
+        usage, timings = {}, {}
+        for count_key, duration_key, usage_key, rate_key in (
+            ("prompt_eval_count", "prompt_eval_duration", "prompt_tokens", "prompt_per_second"),
+            ("eval_count", "eval_duration", "completion_tokens", "predicted_per_second"),
+        ):
+            count, ns = event.get(count_key), event.get(duration_key)
+            if type(count) is int and count >= 0:
+                usage[usage_key] = count
+                if type(ns) is int and ns > 0:
+                    timings[rate_key] = count * 1_000_000_000 / ns
+        yield {"native_parts": [wire], "usage": usage, "timings": timings}
+        return
+    raise ProtocolError("Lo stream Ollama si è chiuso prima del completamento.")
 
 
 async def anthropic_events(events: AsyncIterator[dict]) -> AsyncIterator[dict]:

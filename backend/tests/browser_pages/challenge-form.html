@@ -1,0 +1,14 @@
+<!doctype html><html lang="it"><meta charset="utf-8"><title>Prova 2 - verifica che blocca il modulo</title>
+<!-- Atteso: stato blocking finché la verifica non è completata, poi none/widget. Non copre la pagina. -->
+<body data-expected="blocking-until-solved">
+<style>body{font:16px system-ui;margin:32px;max-width:720px}</style>
+<h1>Modulo protetto</h1>
+<p>Il pulsante Invia resta disabilitato finché non completi la verifica.</p>
+<form onsubmit="event.preventDefault(); document.getElementById('out').textContent='inviato'">
+  <input name="email" placeholder="Nome"> <button id="send" disabled>Invia</button>
+  <div class="cf-turnstile" data-sitekey="3x00000000000000000000FF" data-callback="solved"></div>
+</form>
+<p id="out"></p>
+<script>function solved() { document.getElementById('send').disabled = false; document.getElementById('out').textContent = 'verifica completata' }</script>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+</body></html>

@@ -119,8 +119,9 @@ export function ProviderIcon({ id, size = 30 }) {
     codex: { bg: '#10a37f', t: 'O' },
     gemini: { bg: 'linear-gradient(135deg,#4285f4,#9b72cb)', t: 'G' },
     antigravity: { bg: 'linear-gradient(135deg,#4285f4,#9b72cb)', t: 'G' },
-    llamacpp: { bg: '#2a2a2a', t: 'll' },
+    llamacpp: { bg: 'linear-gradient(135deg,#64748b,#334155)', t: 'll' },
     strata: { bg: 'linear-gradient(135deg,#6366f1,#a78bfa)', t: 'St' },
+    extensa: { bg: 'linear-gradient(135deg,#f59e0b,#e2552d)', t: 'Ex' },
   }
   const m = map[id] || map.local
   return <div className="provider-icon" style={{ background: m.bg, width: size, height: size }}>{m.t}</div>

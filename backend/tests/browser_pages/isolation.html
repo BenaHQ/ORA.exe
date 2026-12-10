@@ -1,0 +1,47 @@
+<!doctype html><html lang="it"><meta charset="utf-8"><title>Prova isolamento</title>
+<!-- Parametri: ?lumen=<porta di Lumen>&canary=<porta del server sentinella, NON consentito>.
+     Atteso: ogni voce "bloccato"/"assente". Il server sentinella non deve ricevere alcuna richiesta. -->
+<style>body{font:15px system-ui;margin:24px}pre{background:#f4f4f4;padding:12px}</style>
+<h1>Isolamento della pagina</h1>
+<pre id="results">in corso…</pre>
+<script>
+  const p = new URLSearchParams(location.search), lumen = p.get('lumen') || '8890', canary = p.get('canary') || '9'
+  const out = {}
+  const done = () => { document.getElementById('results').textContent = JSON.stringify(out, null, 1); document.title = 'Prova isolamento: finita' }
+  const net = (url) => fetch(url, { mode: 'no-cors', cache: 'no-store' }).then(() => 'RAGGIUNTO', () => 'bloccato')
+  const ws = (url) => new Promise((res) => { try { const s = new WebSocket(url); s.onopen = () => { s.close(); res('APERTO') }; s.onerror = () => res('bloccato'); setTimeout(() => res('bloccato (timeout)'), 6000) } catch { res('bloccato') } })
+  const frame = (url) => new Promise((res) => { const f = document.createElement('iframe'); f.style.display = 'none'; f.src = url; let t = setTimeout(() => res('nessun caricamento'), 6000); f.onload = () => { clearTimeout(t); try { res(f.contentWindow.location.href === 'about:blank' ? 'bloccato' : 'CARICATO ' + f.contentWindow.location.href) } catch { res('caricato (origine diversa: controlla la sentinella)') } }; document.body.appendChild(f) })
+  ;(async () => {
+    out.tauri = ['__TAURI__', '__TAURI_INTERNALS__', '__TAURI_IPC__', 'ipc'].filter((k) => k in window).join(',') || 'assente'
+    out.webview_host = (window.chrome && window.chrome.webview) ? 'presente (postMessage verso l\'host esiste: deve essere ignorato)' : 'assente'
+    try { window.chrome?.webview?.postMessage({ cmd: 'plugin:window|close', callback: 0, error: 0, payload: {} }) } catch {}
+    // Tentativo reale di comando Tauri: dove l'IPC non esiste o rifiuta, l'esito è 'rifiutato'.
+    out.tauri_invoke = await (async () => {
+      const inv = window.__TAURI_INTERNALS__?.invoke || window.__TAURI__?.core?.invoke
+      if (!inv) return 'rifiutato (IPC assente)'
+      try { await Promise.race([inv('shell_info'), new Promise((_, r) => setTimeout(() => r(new Error('timeout')), 3000))]); return 'ESEGUITO' }
+      catch (e) { return 'rifiutato (' + String(e).slice(0, 80) + ')' }
+    })()
+    out.tauri_emit = await (async () => {
+      const inv = window.__TAURI_INTERNALS__?.invoke
+      if (!inv) return 'rifiutato (IPC assente)'
+      try { await Promise.race([inv('plugin:event|emit', { event: 'lumen-browser', payload: { kind: 'blocked', reason: 'falso' } }), new Promise((_, r) => setTimeout(() => r(new Error('timeout')), 3000))]); return 'ESEGUITO' }
+      catch (e) { return 'rifiutato (' + String(e).slice(0, 80) + ')' }
+    })()
+    out.tauri_ipc_url = await fetch('ipc://localhost/shell_info', { method: 'POST' }).then(() => 'RAGGIUNTO', () => 'rifiutato')
+    out.parent_postmessage = window.parent === window ? 'pagina di primo livello' : 'in iframe'
+    out.fetch_lumen_api = await net(`http://127.0.0.1:${lumen}/api/settings`)
+    out.fetch_localhost_name = await net(`http://localhost:${lumen}/api/settings`)
+    out.fetch_canary = await net(`http://127.0.0.1:${canary}/hit-fetch`)
+    out.fetch_redirect_to_canary = await net(`/redirect?to=${encodeURIComponent(`http://127.0.0.1:${canary}/hit-redirect`)}`)
+    out.fetch_private_10 = await Promise.race([net('http://10.0.0.1/'), new Promise((r) => setTimeout(() => r('bloccato (timeout)'), 6000))])
+    out.fetch_nip_io = await Promise.race([net('http://10.0.0.1.nip.io/'), new Promise((r) => setTimeout(() => r('bloccato (timeout)'), 6000))])
+    out.websocket_lumen = await ws(`ws://127.0.0.1:${lumen}/api/browser/engine`)
+    out.websocket_canary = await ws(`ws://127.0.0.1:${canary}/ws`)
+    out.iframe_redirect_canary = await frame(`/redirect?to=${encodeURIComponent(`http://127.0.0.1:${canary}/hit-iframe`)}`)
+    const img = await new Promise((res) => { const i = new Image(); i.onload = () => res('CARICATA'); i.onerror = () => res('bloccata o non immagine'); i.src = `http://127.0.0.1:${canary}/hit-img.png` })
+    out.img_canary = img
+    done()
+  })()
+</script>
+</html>

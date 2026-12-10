@@ -10,6 +10,7 @@ import { useApp } from './store'
 import { archiveAssetUrl, originalDocumentUrl, sourceLocation } from './chatSources'
 import DocumentMedia from './DocumentMedia'
 import OpenInMenu from './OpenInMenu'
+import OfficePreview, { OFFICE_FILE, OfficeActions } from './OfficePreview'
 import GitHubReviewDialog from './GitHubReviewDialog'
 import WebResearchHistory, { WebSourceLink } from './WebResearchHistory'
 
@@ -79,11 +80,13 @@ function Preview({ chatId, path, onBack, startPage = 1, sha256 }) {
   const [page, setPage] = useState(startPage)
   const [response, setResponse] = useState(null)
   const isPdf = /\.pdf$/i.test(path)
+  const isOffice = OFFICE_FILE.test(path)
   const record = response?.page === page ? response : null
   const p = record?.file
   const err = record?.error
   const pageCount = response?.file?.page_count
   useEffect(() => {
+    if (isOffice) return undefined
     const request = new AbortController()
     const query = new URLSearchParams({ path })
     if (isPdf) query.set('page', page)
@@ -92,7 +95,7 @@ function Preview({ chatId, path, onBack, startPage = 1, sha256 }) {
       .then((file) => { if (!request.signal.aborted) setResponse({ page, file }) })
       .catch((e) => { if (!request.signal.aborted) setResponse({ page, error: e.message }) })
     return () => request.abort()
-  }, [chatId, path, isPdf, page, sha256])
+  }, [chatId, path, isPdf, isOffice, page, sha256])
   const isMd = /\.(md|markdown)$/i.test(path)
   const isHtml = /\.html?$/i.test(path)
   return (
@@ -100,7 +103,8 @@ function Preview({ chatId, path, onBack, startPage = 1, sha256 }) {
       <div className="preview-head">
         {onBack && <button className="icon-btn sm" title="Indietro" onClick={onBack}><ArrowLeft size={14} /></button>}
         <span className="ellipsis mono small grow" title={path}>{path}</span>
-        {(!sha256 || p) && <button className="btn sm ghost" onClick={() => api.post(`/api/chats/${chatId}/workspace/reveal`, { path })}>
+        {isOffice && <OfficeActions chatId={chatId} path={path} compact />}
+        {!isOffice && (!sha256 || p) && <button className="btn sm ghost" onClick={() => api.post(`/api/chats/${chatId}/workspace/reveal`, { path })}>
           Mostra nella cartella
         </button>}
       </div>
@@ -120,8 +124,9 @@ function Preview({ chatId, path, onBack, startPage = 1, sha256 }) {
           onClick={() => setPage(page + 1)}><ChevronRight size={15} /></button>
         {p?.ocr && <span className="badge outline">OCR</span>}
       </form>}
+      {isOffice && <div className="office-preview-box"><OfficePreview chatId={chatId} path={path} /></div>}
       {err && <div className="small" role="alert" style={{ color: 'var(--danger)', padding: 12 }}>{err}</div>}
-      {!p && !err && <div className="tiny muted" style={{ padding: 12 }}>Caricamento…</div>}
+      {!isOffice && !p && !err && <div className="tiny muted" style={{ padding: 12 }}>Caricamento…</div>}
       {p?.kind === 'image' && <div style={{ padding: 12 }}><img src={p.data} alt={path} style={{ maxWidth: '100%', borderRadius: 8 }} /></div>}
       {p?.kind === 'text' && isHtml && <iframe title={path} className="html-frame" sandbox="allow-scripts" srcDoc={p.text} />}
       {p?.kind === 'text' && isMd && <div style={{ padding: '4px 14px' }}><Markdown text={p.text} /></div>}

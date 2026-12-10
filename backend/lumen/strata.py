@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import threading
 from collections import deque
@@ -121,6 +122,30 @@ def plan(binary: str, args: list[str]) -> dict:
     return result
 
 
+def tuning_plan(result: dict) -> dict:
+    settings = result.get("settings") or {}
+    model = result.get("model") or {}
+    download = result.get("download") or {}
+    flags = result.get("flags")
+    if isinstance(flags, list):
+        flags = " ".join(str(flag) for flag in flags)
+    reserves = re.findall(r"(?:^|\s)--set\s+[\"']?vram-reserve-mib=(\d+)(?=[\s\"']|$)", flags or "")
+    warnings = result.get("warnings") or []
+    note = result.get("drafting")
+    if note and note.startswith("Drafting: MTP sidecar (on;") and "off" in (settings.get("mtp"), settings.get("drafting")):
+        note = None
+    return {
+        "model": model.get("title") or settings.get("model"),
+        "context": settings.get("context"), "kv": settings.get("kv"), "parallel": settings.get("parallel"),
+        "vision": settings.get("vision"), "mtp": settings.get("mtp"), "drafting": settings.get("drafting"),
+        "drafting_note": note,
+        "reserve_vram_mib": int(reserves[-1]) if reserves else None,
+        "engine_ready": bool(download.get("engine_usable")), "download_gb": download.get("gb"),
+        "files": [{key: part.get(key) for key in ("label", "kind", "gb")} for part in download.get("parts") or []],
+        "warnings": [warnings] if isinstance(warnings, str) else warnings,
+    }
+
+
 def validate(binary: str, args: list[str], model: dict | None, *, installed_only: bool = False) -> None:
     try:
         result = plan(binary, args)
@@ -149,6 +174,94 @@ def bridge(action: str, *args: str, timeout: int = 60, progress=None, binary: st
     script = Path(__file__).with_name("strata_bridge.py")
     return run_json([str(python), "-I", "-X", "utf8", str(script), str(root), action, *args],
                     timeout=timeout, progress=progress)
+
+
+PLE_REPO = "strata-engine/Qwen4-35B-A3B-Strata"
+PLE_FILES = {"q4": "Qwen4-35B-A3B-PLE-Q4.gguf", "q8": "Qwen4-35B-A3B-PLE-Q8_0.gguf"}
+PLE_SIZES = {"q4": 11_520_226_288, "q8": 21_760_423_792}
+NATIVE_BUILDS = ("Compact", "Balanced", "Ultra")
+_STRATA_FAMILY_DIR = Path.home() / "AppData" / "Local" / "Strata" / "Strata-data" / "models" / "qwen4-35b-a3b"
+
+
+def ple_table_path(kind: str) -> Path | None:
+    """The downloaded Qwen4 n-gram table of this kind: Strata's model folder or Lumen's Hugging Face downloads."""
+    name = PLE_FILES[kind]
+    places = [_STRATA_FAMILY_DIR / name,
+              *sorted((DATA_DIR / "models" / "hub" / f"models--{PLE_REPO.replace('/', '--')}").glob(f"snapshots/*/{name}"))]
+    return next((p for p in places if p.is_file() and p.stat().st_size == PLE_SIZES[kind]), None)
+
+
+def original_ple_table(model: dict) -> Path | None:
+    """The table the UD GGUF ships with: its second shard (the same Q4 file for every Unsloth quant)."""
+    if model.get("strata_catalog"):
+        shards = sorted(_STRATA_FAMILY_DIR.glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf"))
+        return shards[0] if shards else ple_table_path("q4")
+    path = Path(model.get("path") or "")
+    second = path.with_name(path.name.replace("-00001-of-00002", "-00002-of-00002"))
+    return second if second != path and second.is_file() else None
+
+
+def ple_args(model: dict | None, kind: str | None) -> list[str]:
+    """Flags that pick the n-gram table: --ple for Strata's own builds, the table file for a UD GGUF.
+    A UD launch always names its file: Strata keeps a --set from an earlier launch until another replaces it."""
+    if not model:
+        return []
+    if model.get("strata_catalog") and model.get("variant") in NATIVE_BUILDS:
+        return ["--ple", kind] if kind else []
+    if kind == "q8":
+        table = ple_table_path("q8")
+        if not table:
+            raise ValueError("La tabella n-gram Q8_0 non è ancora sul computer: scaricala da Engine e tuning "
+                             "(voce 'Tabella n-gram') oppure scegli Q4.")
+    else:
+        table = original_ple_table(model)
+    return ["--set", f"ple-gguf={table}"] if table else []
+
+
+_ENGINE_LOG = re.compile(r"Engine log\s+(.+?\.engine\.log)")
+_ARENA_SHORT = re.compile(r"not enough RAM for the expert arena \(it needs ([\d.]+) GiB.*? and ([\d.]+) GiB is available "
+                          r"\(([\d.]+) GiB short")
+_VRAM_LOW = re.compile(r"(\d+) MiB of VRAM free with everything loaded - LOW")
+
+
+def _engine_log(lines: list[str]) -> Path | None:
+    for line in reversed(lines):
+        match = _ENGINE_LOG.search(line)
+        if match:
+            return Path(match.group(1).strip())
+    # The launcher prints the log path after the server answers: fall back to the newest one.
+    folder = Path.home() / "AppData" / "Local" / "Strata" / "launch"
+    logs = sorted(folder.glob("*.engine.log"), key=lambda p: p.stat().st_mtime, reverse=True) if folder.is_dir() else []
+    return logs[0] if logs else None
+
+
+def diagnose(lines: list[str]) -> list[dict]:
+    """Warn about the slow paths Strata falls back to silently (experts read from disk, VRAM too full)."""
+    path = _engine_log(lines)
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace") if path else ""
+    except OSError:
+        return []
+    run = text[text.rfind("engine started"):] if "engine started" in text else text
+    found = []
+    if arena := _ARENA_SHORT.search(run):
+        need, have, short = arena.groups()
+        found.append({
+            "level": "error", "title": "Strata sta leggendo gli expert dal disco",
+            "text": (f"All'avvio servivano {need} GB di RAM libera per l'arena degli expert e ce n'erano {have} "
+                     f"(mancano {short} GB). Gli expert vengono letti dall'SSD a ogni token e la generazione è molto "
+                     "più lenta (Qwen4 IQ3_XXS su questo PC: 14-16 tok/s invece di 70-77). Chiudi le app che occupano RAM "
+                     "(browser, ChatGPT, altri modelli) e imposta 'RAM da lasciare libera' a 0, "
+                     "poi premi 'Riavvia con queste impostazioni'. Ridurre il contesto o spegnere la visione libera "
+                     "altra RAM."),
+        })
+    if vram := _VRAM_LOW.search(run):
+        found.append({
+            "level": "warning", "title": f"Solo {vram.group(1)} MiB di VRAM liberi",
+            "text": ("La scheda è quasi piena: se un'altra app chiede VRAM, Windows sposta memoria nella RAM condivisa "
+                     "e la generazione può crollare. Imposta 'VRAM riservata' a 512 MiB e attiva 'VRAM elastica'."),
+        })
+    return found
 
 
 def installed_feed() -> str:

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp, BookOpen, ChartPie, Check, FileCode, FileText, Globe, Image as ImageIcon, ListChecks, ListPlus, MemoryStick, Monitor, Paperclip, Plug, Shield,
   ShieldAlert, ShieldCheck, ShieldQuestion, Sparkles, Square, Wrench, X,
@@ -9,6 +9,7 @@ import { Popover, Switch } from './ui'
 import EffortPicker from './EffortPicker'
 import { apiSelection } from './endpoints'
 import { contextInput, formatContextNumber } from './contextUsage'
+import { useComposerDraft } from './composerDrafts'
 
 export const TOOL_GROUPS = [
   { id: 'web', label: 'Ricerca web', icon: Globe },
@@ -112,11 +113,33 @@ function matchCommand(text, commands, skills) {
   return { command, arg: (m[2] || '').trim() }
 }
 
-export default function Composer({ onSend, onStop, onQueue, onContext, streaming, blocked, placeholder, autoFocus, initial, chatId, projectId, context, queued = 0, commands = [] }) {
+function imageData(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(new Error(`Impossibile leggere ${file.name}.`))
+    reader.readAsDataURL(file)
+  })
+}
+
+function DraftImage({ file }) {
+  const [url, setUrl] = useState(null)
+  useEffect(() => {
+    const source = URL.createObjectURL(file)
+    setUrl(source)
+    return () => URL.revokeObjectURL(source)
+  }, [file])
+  return url && <img src={url} alt={file.name} />
+}
+
+export default function Composer({ modelPicker = null, onSend, onStop, onQueue, onContext, streaming, blocked, placeholder, autoFocus, initial, chatId, projectId, context, queued = 0, commands = [] }) {
   const { options, setOptions, setChatMemory, engine, endpoints, toast, chats, projects, models } = useApp()
-  const [text, setText] = useState(initial || '')
-  const [images, setImages] = useState([])
-  const [files, setFiles] = useState([])
+  const { draft, ready, saving, error, conflict, recovery, change, useCurrent, useSaved, recover } = useComposerDraft(chatId, projectId)
+  const { text, textVersion, attachments } = draft
+  const setText = useCallback((value) => change((current) => {
+    const next = typeof value === 'function' ? value(current.text) : value
+    return next === current.text ? current : { ...current, text: next, textVersion: crypto.randomUUID() }
+  }), [change])
   const [toolsOpen, setToolsOpen] = useState(false)
   const [tok, setTok] = useState(null)
   const [sel, setSel] = useState(0)
@@ -138,14 +161,26 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
     enabled.delete('mcp')
   }
 
-  useEffect(() => { if (initial !== undefined) { setText(initial); if (initial) requestAnimationFrame(() => { const el = ta.current; if (el) { el.focus(); el.setSelectionRange(initial.length, initial.length) } }) } }, [initial])
+  useEffect(() => {
+    if (!ready || initial === undefined) return
+    setText(initial)
+    if (initial) requestAnimationFrame(() => {
+      const el = ta.current
+      if (!el) return
+      el.focus()
+      // Nei modelli di attività il primo [segnaposto] resta selezionato, così si sovrascrive scrivendo.
+      const slot = /\[[^\]\n]{1,80}\]/.exec(initial)
+      if (slot) el.setSelectionRange(slot.index, slot.index + slot[0].length)
+      else el.setSelectionRange(initial.length, initial.length)
+    })
+  }, [initial, ready, setText])
   useLayoutEffect(() => {
     const el = ta.current
     if (!el) return
     el.style.height = 'auto'
     el.style.height = `${Math.min(el.scrollHeight, 240)}px`
   }, [text])
-  useEffect(() => { if (autoFocus) ta.current?.focus() }, [autoFocus])
+  useEffect(() => { if (autoFocus && ready) ta.current?.focus() }, [autoFocus, ready])
 
   const items = useMemo(() => {
     if (!tok) return []
@@ -180,9 +215,9 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
     requestAnimationFrame(() => { const el = ta.current; const pos = tok.start + insert.length; el?.focus(); el?.setSelectionRange(pos, pos) })
   }
   const runCommand = async (command, arg) => {
-    const before = text
     try {
-      if (await command.run(arg) !== false) setText((draft) => draft === before ? '' : draft)
+      if (await command.run(arg) !== false) change((current) => current.textVersion === textVersion
+        ? { ...current, text: '', textVersion: '' } : current)
     } catch (e) { toast(e.message, 'error') }
   }
 
@@ -193,27 +228,34 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
     setOptions({ tools: [...s] })
   }
   const send = async () => {
-    const invoked = !images.length && !files.length && matchCommand(text.trim(), commands, sugg.skillList)
+    if (!ready || sending) return
+    const invoked = !attachments.length && matchCommand(text.trim(), commands, sugg.skillList)
     if (invoked) {
       setTok(null)
       await runCommand(invoked.command, invoked.arg)
       return
     }
-    if (sending || blocked || (!text.trim() && !images.length && !files.length)) return
+    if (blocked || (!text.trim() && !attachments.length)) return
     if (planning && isCli) {
       toast('Per la modalità Piano scegli un modello locale o API.', 'error')
       return
     }
-    if (remote?.endpoint && images.length > 0 && !allowsVision) {
+    const inlineImages = attachments.filter((item) => item.inline)
+    if (remote?.endpoint && inlineImages.length > 0 && !allowsVision) {
       toast('Scegli un modello con input immagini o rimuovi le immagini dalla bozza.', 'error')
       return
     }
     setSending(true)
     try {
+      const images = await Promise.all(inlineImages.map((item) => imageData(item.file)))
+      const files = attachments.filter((item) => !item.inline).map((item) => item.file)
       if (await onSend(text.trim(), images, files) === false) return
-      setText((draft) => draft === text ? '' : draft)
-      setImages((draft) => draft.filter((item) => !images.includes(item)))
-      setFiles((draft) => draft.filter((item) => !files.includes(item)))
+      const sent = new Set(attachments.map((item) => item.id))
+      change((current) => ({
+        ...current,
+        ...(current.textVersion === textVersion && { text: '', textVersion: '' }),
+        attachments: current.attachments.filter((item) => !sent.has(item.id)),
+      }))
       setTok(null)
       sugg.refreshFiles()
     } catch (e) {
@@ -221,16 +263,28 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
     } finally { setSending(false) }
   }
   const addFiles = (list) => {
-    for (const f of list) {
-      if (f.type.startsWith('image/') && allowsVision) {
-        const r = new FileReader()
-        r.onload = () => setImages((x) => [...x, r.result])
-        r.readAsDataURL(f)
-      } else {
-        setFiles((x) => [...x, f])
-      }
-    }
+    if (!ready || !list.length) return
+    const added = Array.from(list, (file) => ({ id: crypto.randomUUID(), file, inline: Boolean(allowsVision && file.type.startsWith('image/')) }))
+    change((current) => ({ ...current, attachments: [...current.attachments, ...added] }))
   }
+  // "Richiedi modifiche" dal pannello del browser: citazione nel testo e ritaglio come immagine allegata.
+  const addFilesRef = useRef(addFiles)
+  useLayoutEffect(() => { addFilesRef.current = addFiles })
+  useEffect(() => {
+    const onInsert = async (e) => {
+      const { text: quoted = '', images = [] } = e.detail || {}
+      if (quoted) setText((current) => (current.trim() ? `${current.trimEnd()}\n\n${quoted}` : quoted))
+      const files = await Promise.all(images.filter(Boolean).map(async (url, i) => {
+        const blob = await (await fetch(url)).blob()
+        return new File([blob], `selezione-pagina-${i + 1}.jpg`, { type: blob.type || 'image/jpeg' })
+      }))
+      if (files.length) addFilesRef.current(files)
+      requestAnimationFrame(() => { const el = ta.current; if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length) } })
+    }
+    window.addEventListener('lumen:composer-insert', onInsert)
+    return () => window.removeEventListener('lumen:composer-insert', onInsert)
+  }, [setText])
+  const removeAttachment = (id) => change((current) => ({ ...current, attachments: current.attachments.filter((item) => item.id !== id) }))
 
   const onKeyDown = (e) => {
     if (tok && items.length) {
@@ -242,7 +296,7 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() }
   }
 
-  const canSend = Boolean(text.trim() || images.length || files.length)
+  const canSend = ready && Boolean(text.trim() || attachments.length)
   return (
     <div className="composer" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); addFiles(e.dataTransfer.files) }}>
       {tok && (
@@ -265,32 +319,44 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
           })}
         </div>
       )}
-      {(images.length > 0 || files.length > 0) && <div className="attach-row">
-        {images.map((src, i) => <div key={i} className="attach"><img src={src} alt="" />
-          <button onClick={() => setImages(images.filter((_, k) => k !== i))}><X size={12} /></button></div>)}
-        {files.map((f, i) => <div key={`f${i}`} className="attach file-chip"><FileText size={15} />
-          <div className="grow" style={{ minWidth: 0 }}><div className="ellipsis small" style={{ fontWeight: 500 }}>{f.name}</div>
-            <div className="tiny faint">{fmtBytes(f.size)}</div></div>
-          <button onClick={() => setFiles(files.filter((_, k) => k !== i))}><X size={12} /></button></div>)}
+      {attachments.length > 0 && <div className="attach-row">
+        {attachments.map(({ id, file, inline }) => <div key={id} className={`attach${inline ? '' : ' file-chip'}`}>
+          {inline ? <DraftImage file={file} /> : <><FileText size={15} />
+            <div className="grow" style={{ minWidth: 0 }}><div className="ellipsis small" style={{ fontWeight: 500 }}>{file.name}</div>
+              <div className="tiny faint">{fmtBytes(file.size)}</div></div></>}
+          <button aria-label={`Rimuovi ${file.name}`} onClick={() => removeAttachment(id)}><X size={12} /></button>
+        </div>)}
       </div>}
-      <textarea ref={ta} rows={1} value={text} placeholder={placeholder || (streaming ? 'Scrivi il prossimo messaggio: parte quando il modello ha finito…' : 'Scrivi un messaggio… (@ per citare un file, / per comandi e skill)')}
+      <textarea ref={ta} rows={1} value={text} disabled={!ready}
+        placeholder={!ready ? 'Apro la bozza…' : placeholder || (streaming ? 'Scrivi il prossimo messaggio: parte quando il modello ha finito…' : 'Scrivi un messaggio… (@ per citare un file, / per comandi e skill)')}
         onChange={(e) => { setText(e.target.value); updateTok(e.target.value, e.target.selectionStart) }}
         onClick={(e) => updateTok(text, e.currentTarget.selectionStart)}
         onBlur={() => setTimeout(() => setTok(null), 120)}
         onPaste={(e) => { if (e.clipboardData.files.length) { addFiles(e.clipboardData.files); e.preventDefault() } }}
         onKeyDown={onKeyDown} />
+      {(text || attachments.length > 0 || recovery) && <div className="composer-draft-state tiny muted">
+        <span role="status">{error ? 'Salvataggio della bozza non disponibile.' : saving ? 'Salvataggio bozza…'
+          : conflict ? 'Una modifica da un’altra finestra è già salvata. Questa bozza è conservata a parte.'
+          : recovery ? 'È disponibile una bozza recuperata.' : 'Bozza salvata in questo browser.'}</span>
+        {conflict ? <div className="row">
+          <button className="btn sm" disabled={saving} onClick={useCurrent}>Usa questa bozza</button>
+          <button className="btn sm ghost" disabled={saving} onClick={useSaved}>Apri la bozza salvata</button>
+        </div> : recovery && <button className="btn sm ghost" disabled={saving} onClick={recover}>Ripristina bozza recuperata</button>}
+      </div>}
       <div className="composer-row">
         <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.target.value = '' }} />
-        <button className="icon-btn" title="Allega file (PDF, Word, codice, immagini, audio…)" onClick={() => fileRef.current?.click()}><Paperclip size={17} /></button>
+        <button className="icon-btn" disabled={!ready} title="Allega file (PDF, Word, codice, immagini, audio…)" onClick={() => fileRef.current?.click()}><Paperclip size={17} /></button>
         {(isCli || allowsTools) && <PermissionPicker restricted={restricted} />}
         {(!isCli || planning) && <button className={`chip ${planning ? 'on' : ''}`} aria-pressed={planning}
           title="Modalità Piano. Consulta le fonti e prepara una proposta da approvare."
           onClick={() => setOptions((previous) => ({ ...previous, planning: !previous.planning }))}>
           <ListChecks size={14} /> Piano
         </button>}
-        {!remote && <EffortPicker />}
+        <EffortPicker />
         {allowsTools && <>
           <button className={`chip ${enabled.has('web') ? 'on' : ''}`} onClick={() => toggle('web')}><Globe size={14} /> Web</button>
+          {enabled.has('browser') && <button className="chip on composer-browser-chip" title="Browser attivo: il modello può navigare nel pannello accanto alla chat. Clicca per disattivarlo."
+            onClick={() => toggle('browser')}><Monitor size={14} /> Browser <X size={12} /></button>}
           <div style={{ position: 'relative' }}>
             <button className={`chip ${enabled.size > (enabled.has('web') ? 1 : 0) ? 'on' : ''}`} onClick={() => setToolsOpen(!toolsOpen)}>
               <Wrench size={14} /> Strumenti {enabled.size - (enabled.has('web') ? 1 : 0) > 0 && <span>· {enabled.size - (enabled.has('web') ? 1 : 0)}</span>}
@@ -310,6 +376,7 @@ export default function Composer({ onSend, onStop, onQueue, onContext, streaming
           </div>
         </>}
         <div className="composer-actions">
+          {modelPicker}
           {onContext && <ContextRing context={context} onClick={onContext} />}
           {queued > 0 && (onQueue ? <button className="chip" onClick={onQueue} aria-label={`Gestisci coda (${queued})`} aria-haspopup="dialog">
             <ListPlus size={13} /> {queued} in coda

@@ -2,16 +2,19 @@ import { useState } from 'react'
 import { Brain, Check, ChevronDown } from 'lucide-react'
 import { useApp } from './store'
 import { Popover } from './ui'
-import { cliChoice, cliEffortItems, cliProvider, effortLabel, localEffort, localEffortItems } from './effort'
-import { localSelection, localValue } from './localModels'
+import { cliChoice, cliEffortItems, cliProvider, localEffort, localEffortItems, ollamaThinkingLabel } from './effort'
+import { findLocalModel, localSelection, localValue } from './localModels'
+import { apiSelection } from './endpoints'
 
 const QWEN4_STRATA_REASONING = { efforts: ['low', 'high', 'xhigh'], default: 'high', can_off: true }
 
 /** Chip del composer per scegliere quanto ragiona il modello (locale o cloud). */
 export default function EffortPicker() {
-  const { options, setOptions, engine, models, strataModels, providers } = useApp()
+  const app = useApp()
+  const { options, setOptions, engine, models, providers, endpoints } = app
   const [open, setOpen] = useState(false)
   const provider = cliProvider(options, providers)
+  const remote = apiSelection(options.model, endpoints)
 
   let items, value, pick, title, source
   if (provider) {
@@ -23,14 +26,22 @@ export default function EffortPicker() {
     pick = (effort) => setOptions((o) => ({
       ...o, cli: { ...(o.cli || {}), [provider.id]: { ...((o.cli || {})[provider.id] || {}), model: choice.model, effort } },
     }))
+  } else if (remote) {
+    const values = remote.endpoint?.protocol === 'ollama' && remote.capabilities?.thinking_values
+    if (!values?.length) return null
+    items = [{ value: '', label: 'Predefinito' }, ...values.map((think) => ({
+      value: `ollama:${JSON.stringify(think)}`, label: ollamaThinkingLabel(think),
+    }))]
+    value = items.some((item) => item.value === options.effort) ? options.effort : ''
+    title = remote.modelId
+    source = 'Livelli dichiarati dal modello in Ollama.'
+    pick = (effort) => setOptions({ effort, thinking: effort !== 'ollama:false' })
   } else {
-    if (options.model?.startsWith('api:')) return null
     const selection = localSelection(options.model)
     if (!selection && engine.status === 'idle') return null
     const engineId = selection?.engine || engine.engine
     const modelId = selection?.modelId || engine.model_id
-    const model = (engineId === 'strata' ? strataModels.find((m) => m.id === modelId) : null)
-      ?? models.find((m) => m.id === modelId)
+    const model = findLocalModel(app, { engine: engineId, modelId }) ?? models.find((m) => m.id === modelId)
     const current = !selection || localValue(engine.engine, engine.model_id) === options.model
     const family = model?.family ?? (current ? engine.catalog?.[0] : null)
     const strataCaps = engineId === 'strata' && family === 'qwen4-35b-a3b' ? QWEN4_STRATA_REASONING : null
@@ -40,14 +51,15 @@ export default function EffortPicker() {
     // un livello scelto per un altro modello e non accettato da questo vale come "predefinito"
     value = items.some((i) => i.value === cur) ? cur : ''
     title = model?.name || (current ? engine.model_name : null) || 'Modello locale'
-    source = strataCaps ? 'Livelli supportati da Strata per questo modello.' : 'Livelli letti dal chat template del modello.'
+    source = strataCaps ? 'Livelli supportati da Strata per questo modello.'
+      : engineId === 'extensa' ? 'Livelli supportati da Extensa.' : 'Livelli letti dal chat template del modello.'
     pick = (effort) => setOptions({ effort, thinking: effort !== 'off' })
   }
 
   return (
     <div style={{ position: 'relative' }}>
-      <button className={`chip ${value !== 'off' ? 'on' : ''}`} title="Livello di ragionamento" onClick={() => setOpen(!open)}>
-        <Brain size={14} /> {value === '' ? 'Ragionamento' : effortLabel(value)} <ChevronDown size={12} />
+      <button className={`chip ${value !== 'off' && value !== 'ollama:false' ? 'on' : ''}`} title="Livello di ragionamento" onClick={() => setOpen(!open)}>
+        <Brain size={14} /> {value === '' ? 'Ragionamento' : items.find((item) => item.value === value)?.label} <ChevronDown size={12} />
       </button>
       <Popover open={open} onClose={() => setOpen(false)} style={{ bottom: 40, left: 0, width: 240, padding: 6 }}>
         <div className="menu-head ellipsis" title={title}>Ragionamento · {title}</div>

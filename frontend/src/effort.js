@@ -4,7 +4,8 @@ export const EFFORT_LABELS = {
   off: 'Spento', none: 'Spento', minimal: 'Minimo', low: 'Basso', medium: 'Medio', high: 'Alto',
   xhigh: 'Molto alto', max: 'Massimo', ultra: 'Ultra',
 }
-export const effortLabel = (e) => EFFORT_LABELS[e] || e
+export const effortLabel = (e) => Object.hasOwn(EFFORT_LABELS, e) ? EFFORT_LABELS[e] : e
+export const ollamaThinkingLabel = (value) => value === true ? 'Acceso' : value === false ? 'Spento' : effortLabel(value)
 
 /** Provider CLI selezionato, o null se la chat usa il modello locale. */
 export function cliProvider(options, providers) {

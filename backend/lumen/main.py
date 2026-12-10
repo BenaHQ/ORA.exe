@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import io
 import json
 import mimetypes
 import os
 import subprocess
 import threading
+import uuid
 import zipfile
 import zlib
 from collections import deque
@@ -17,7 +19,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 from urllib.parse import quote
 
-from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictInt, ValidationError
@@ -25,11 +27,13 @@ from sse_starlette.sse import AppStatus, EventSourceResponse
 
 from . import chat as chatmod
 from . import chat_archive, chat_package
-from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from . import auto_review, dataset_gen, finetune, git_panel, github_review, model_comparison, open_with, plugins, project_instructions, remote_artifacts, remote_jobs, schedules, semantic_index, terminal, worktrees
-from .browser import browser
-from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, save_settings
-from . import embeddings, engine_updates, media_clips, strata
+from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, connectors, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
+from . import auto_review, git_panel, github_review, model_comparison, open_with, plugins, project_instructions, remote_artifacts, remote_jobs, schedules, semantic_index, terminal, worktrees
+from . import app_identity, browser as browser_module, browser_policy
+from .browser import legacy_browser as browser  # pannello legacy; gli strumenti usano browser.browser
+from .shell_link import link as shell_link
+from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, replace_setting, save_settings
+from . import embeddings, engine_updates, extensa, library, media_clips, office, strata
 from .engines import CREATE_NO_WINDOW, manager
 from .mcp_client import mcp_manager
 
@@ -49,7 +53,6 @@ async def lifespan(app: FastAPI):
     indexing_stop = threading.Event()
     indexing = asyncio.create_task(asyncio.to_thread(semantic_index.run, indexing_stop))
     scheduler = asyncio.create_task(schedules.loop())
-    finetune.load()
     try:
         yield
     finally:
@@ -132,7 +135,7 @@ async def list_engines():
     devices = await asyncio.to_thread(llama_devices, llama)
     return [{
         "id": eid, "name": e["name"], "description": e["description"], "groups": e["groups"], "fields": e["fields"],
-        "binary": llama if eid == "llamacpp" else find_strata(),
+        "binary": llama if eid == "llamacpp" else find_strata() if eid == "strata" else extensa.find_binary(),
         "devices": devices if eid == "llamacpp" else [],
         "port": s["engines"][eid]["port"],
     } for eid, e in engines.ENGINES.items()]
@@ -348,6 +351,71 @@ async def reset_profile(model_id: str, engine: str = "llamacpp"):
     return await get_profile(model_id, engine)
 
 
+# -- preset salvati: più set di impostazioni con un nome per ogni modello ed engine
+def _preset(row: dict) -> dict:
+    return {"id": row["id"], "name": row["name"], "params": db.jloads(row["params"], {}),
+            "created": row["created"], "used": row["used"]}
+
+
+def _preset_row(model_id: str, preset_id: str) -> dict:
+    row = db.row("SELECT * FROM engine_presets WHERE id=? AND model_id=?", (preset_id, model_id))
+    if not row:
+        raise HTTPException(404, "Preset non trovato")
+    return row
+
+
+@app.get("/api/presets/{model_id}")
+async def list_presets(model_id: str, engine: str = "llamacpp"):
+    rows = db.rows("SELECT * FROM engine_presets WHERE model_id=? AND engine=? ORDER BY COALESCE(used, created) DESC",
+                   (model_id, engine))
+    return [_preset(r) for r in rows]
+
+
+@app.post("/api/presets/{model_id}")
+async def create_preset(model_id: str, engine: str = "llamacpp", body: dict = Body(...)):
+    if engine not in engines.ENGINES:
+        raise HTTPException(400, "Engine sconosciuto")
+    name = str(body.get("name") or "").strip()[:80]
+    params = body.get("params")
+    if not name or not isinstance(params, dict):
+        raise HTTPException(400, "Servono un nome e le impostazioni")
+    if db.row("SELECT 1 FROM engine_presets WHERE model_id=? AND engine=? AND name=?", (model_id, engine, name)):
+        raise HTTPException(409, f"Esiste già un preset chiamato «{name}»")
+    pid = uuid.uuid4().hex[:16]
+    db.execute("INSERT INTO engine_presets VALUES (?,?,?,?,?,?,?)",
+               (pid, model_id, engine, name, json.dumps(params), db.now(), db.now()))
+    return _preset(_preset_row(model_id, pid))
+
+
+@app.put("/api/presets/{model_id}/{preset_id}")
+async def update_preset(model_id: str, preset_id: str, body: dict = Body(...)):
+    row = _preset_row(model_id, preset_id)
+    name = str(body.get("name") or row["name"]).strip()[:80] or row["name"]
+    if name != row["name"] and db.row("SELECT 1 FROM engine_presets WHERE model_id=? AND engine=? AND name=? AND id<>?",
+                                      (model_id, row["engine"], name, preset_id)):
+        raise HTTPException(409, f"Esiste già un preset chiamato «{name}»")
+    params = body.get("params")
+    db.execute("UPDATE engine_presets SET name=?, params=? WHERE id=?",
+               (name, json.dumps(params) if isinstance(params, dict) else row["params"], preset_id))
+    return _preset(_preset_row(model_id, preset_id))
+
+
+@app.delete("/api/presets/{model_id}/{preset_id}")
+async def delete_preset(model_id: str, preset_id: str):
+    _preset_row(model_id, preset_id)
+    db.execute("DELETE FROM engine_presets WHERE id=?", (preset_id,))
+    return {"ok": True}
+
+
+@app.post("/api/presets/{model_id}/{preset_id}/apply")
+async def apply_preset(model_id: str, preset_id: str):
+    """Copia il preset nelle impostazioni del modello: il prossimo caricamento le usa."""
+    row = _preset_row(model_id, preset_id)
+    db.execute("INSERT OR REPLACE INTO profiles VALUES (?,?,?,?)", (model_id, row["engine"], row["params"], db.now()))
+    db.execute("UPDATE engine_presets SET used=? WHERE id=?", (db.now(), preset_id))
+    return _preset(_preset_row(model_id, preset_id))
+
+
 # installazione Strata (solo su clic esplicito dell'utente nella UI)
 strata_install = {"status": "idle", "lines": deque(maxlen=500)}
 
@@ -411,6 +479,15 @@ async def local_strata_models():
                 *(m for m in candidates if m["path"] in compatible)]
     except (ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise HTTPException(502, str(exc)) from exc
+
+
+@app.get("/api/models/extensa")
+async def local_extensa_models():
+    models = await asyncio.to_thread(extensa.scan_models)
+    times = engines._load_times()
+    for m in models:
+        m["load_time"] = times.get(m["id"])
+    return models
 
 
 async def _run_local_job(request: Request, work, *args, **kwargs):
@@ -1185,8 +1262,10 @@ async def remote_worker_info(request: Request):
 @app.get("/api/remote-worker/catalog")
 async def remote_worker_catalog(request: Request):
     _remote_loopback(request)
-    local, strata_models = await asyncio.gather(local_models(), local_strata_models(), return_exceptions=True)
-    return remote_jobs.catalog(local if isinstance(local, list) else [], strata_models if isinstance(strata_models, list) else [])
+    local, strata_models, extensa_models = await asyncio.gather(
+        local_models(), local_strata_models(), local_extensa_models(), return_exceptions=True)
+    return remote_jobs.catalog(local if isinstance(local, list) else [], strata_models if isinstance(strata_models, list) else [],
+                               extensa_models if isinstance(extensa_models, list) else [])
 
 
 @app.put("/api/remote-worker/jobs/{job_id}")
@@ -1404,6 +1483,134 @@ async def chat_workspace_file(cid: str, path: str, page: int | None = None, sha2
         raise HTTPException(400, str(e)) from e
     except rag.PdfVersionError as e:
         raise HTTPException(409, str(e)) from e
+
+
+def _workspace_target(cid: str, path: str) -> Path:
+    ctx = _chat_workspace(cid)
+    try:
+        target = ctx.safe(path)
+    except (OSError, RuntimeError, ValueError) as e:
+        raise HTTPException(400, str(e)) from e
+    if not target.is_file():
+        raise HTTPException(404, "File non trovato")
+    return target
+
+
+RAW_TYPES = {".pdf": "application/pdf", ".txt": "text/plain; charset=utf-8", ".md": "text/plain; charset=utf-8",
+             ".csv": "text/plain; charset=utf-8", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+             ".gif": "image/gif", ".webp": "image/webp"}
+
+
+@app.get("/api/chats/{cid}/workspace/raw")
+async def chat_workspace_raw(cid: str, path: str):
+    """File grezzo per il visore accanto alla chat (PDF nel visore del browser, testi, immagini)."""
+    target = _workspace_target(cid, path)
+    media = RAW_TYPES.get(target.suffix.lower())
+    if not media:
+        raise HTTPException(400, "Formato non visualizzabile direttamente.")
+    return FileResponse(target, media_type=media, content_disposition_type="inline", filename=target.name,
+                        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "no-store"})
+
+
+@app.get("/api/chats/{cid}/workspace/office-preview")
+async def chat_workspace_office_preview(cid: str, path: str):
+    target = _workspace_target(cid, path)
+    if target.suffix.lower() not in office.PREVIEW_EXT:
+        raise HTTPException(400, "Anteprima disponibile per Word, Excel, PowerPoint ed email.")
+    try:
+        html_text = await asyncio.to_thread(office.preview_html, target)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(422, f"Impossibile leggere il documento: {e}") from e
+    stat_info = target.stat()
+    return {"path": path, "html": html_text, "size": stat_info.st_size, "mtime": stat_info.st_mtime,
+            "pdf": target.suffix.lower() in office.PDF_SOURCES}
+
+
+OPENABLE_EXT = office.PREVIEW_EXT | {".pdf", ".csv", ".txt", ".md", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"}
+
+
+@app.post("/api/chats/{cid}/workspace/open-file")
+async def chat_workspace_open_file(cid: str, body: dict = Body(default={})):
+    target = _workspace_target(cid, str(body.get("path") or ""))
+    if target.suffix.lower() not in OPENABLE_EXT:
+        raise HTTPException(400, "Per sicurezza Lumen apre soltanto documenti, fogli, presentazioni, email, PDF e immagini.")
+    try:
+        os.startfile(str(target))  # noqa: S606
+    except OSError as e:
+        raise HTTPException(400, f"Nessuna app predefinita per questo file: {e}") from e
+    return {"ok": True}
+
+
+@app.post("/api/chats/{cid}/workspace/export-pdf")
+async def chat_workspace_export_pdf(cid: str, body: dict = Body(default={})):
+    path = str(body.get("path") or "")
+    source = _workspace_target(cid, path)
+    ctx = _chat_workspace(cid)
+    try:
+        target = ctx.safe(Path(path).with_suffix(".pdf").as_posix(), "write")
+        await asyncio.to_thread(office.export_pdf, source, target)
+    except office.OfficeError as e:
+        raise HTTPException(400, str(e)) from e
+    except (OSError, RuntimeError, ValueError) as e:
+        raise HTTPException(400, str(e)) from e
+    return {"path": target.relative_to(ctx.root.resolve()).as_posix()}
+
+
+@app.get("/api/library")
+async def library_items(kind: str | None = None, q: str = "", project_id: str | None = None):
+    if kind and kind not in library.KINDS:
+        raise HTTPException(400, "Tipo di documento sconosciuto.")
+    return await asyncio.to_thread(library.items, kind=kind, query=q, project_id=project_id)
+
+
+@app.get("/api/office/status")
+async def office_status():
+    return await asyncio.to_thread(office.office_available)
+
+
+OFFICE_DIR = DATA_DIR / "office"
+
+
+@app.post("/api/office/logo")
+async def office_logo_upload(file: UploadFile = File(...)):
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in office.LOGO_EXT:
+        raise HTTPException(400, "Il logo deve essere un'immagine PNG o JPG.")
+    data = await file.read()
+    if not data or len(data) > 4 * 1024 * 1024:
+        raise HTTPException(400, "Il logo deve pesare meno di 4 MB.")
+
+    def store() -> str:
+        from PIL import Image, UnidentifiedImageError
+        try:
+            with Image.open(io.BytesIO(data)) as image:
+                image.verify()
+        except (UnidentifiedImageError, OSError) as e:
+            raise HTTPException(400, "Il file non è un'immagine valida.") from e
+        OFFICE_DIR.mkdir(parents=True, exist_ok=True)
+        for old in OFFICE_DIR.glob("logo.*"):
+            old.unlink(missing_ok=True)
+        target = OFFICE_DIR / f"logo{suffix}"
+        target.write_bytes(data)
+        return str(target)
+
+    path = await asyncio.to_thread(store)
+    return save_settings({"office": {"logo": path}})["office"]
+
+
+@app.get("/api/office/logo")
+async def office_logo():
+    brand = office.brand_from(load_settings().get("office"))
+    if not brand or not brand.logo:
+        raise HTTPException(404, "Nessun logo")
+    return FileResponse(brand.logo, headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/office/logo")
+async def office_logo_delete():
+    for old in OFFICE_DIR.glob("logo.*"):
+        old.unlink(missing_ok=True)
+    return save_settings({"office": {"logo": ""}})["office"]
 
 
 @app.post("/api/chats/{cid}/workspace/reveal")
@@ -1913,107 +2120,6 @@ async def toggle_skill(slug: str):
     return {"ok": True}
 
 
-# ---------------------------------------------------------------- fine-tuning (CLI di Unsloth Studio)
-async def _ft_call(fn, *args, **kwargs):
-    try:
-        return await asyncio.to_thread(fn, *args, **kwargs)
-    except LookupError as e:
-        raise HTTPException(404, str(e)) from e
-    except (ValueError, OSError) as e:
-        raise HTTPException(400, str(e)) from e
-
-
-@app.get("/api/finetune")
-async def finetune_info():
-    return await asyncio.to_thread(finetune.info)
-
-
-@app.get("/api/finetune/doctor")
-async def finetune_doctor():
-    return await asyncio.to_thread(finetune.doctor)
-
-
-async def _free_gpu(body: dict) -> None:
-    if body.get("unload_engine"):
-        try:
-            await manager.unload()
-        except Exception as e:  # noqa: BLE001 - il motivo viene mostrato all'utente
-            raise HTTPException(409, f"Non riesco a scaricare il modello della chat: {e}") from e
-
-
-@app.post("/api/finetune/train", status_code=201)
-async def finetune_train(body: dict = Body(...)):
-    if not body.get("dry_run"):
-        await _free_gpu(body)
-    return await _ft_call(finetune.train, body)
-
-
-@app.get("/api/finetune/jobs/{job_id}")
-async def finetune_job(job_id: str, after: int = 0):
-    return await _ft_call(finetune.get, job_id, after)
-
-
-@app.post("/api/finetune/jobs/{job_id}/stop")
-async def finetune_stop(job_id: str):
-    return await _ft_call(finetune.stop, job_id)
-
-
-@app.delete("/api/finetune/jobs/{job_id}")
-async def finetune_delete(job_id: str):
-    await _ft_call(finetune.delete, job_id)
-    return {"ok": True}
-
-
-@app.post("/api/finetune/jobs/{job_id}/export", status_code=201)
-async def finetune_export(job_id: str, body: dict = Body(...)):
-    await _free_gpu(body)
-    return await _ft_call(finetune.export, job_id, str(body.get("checkpoint") or ""), str(body.get("format") or "gguf"),
-                          str(body.get("quantization") or "q4_k_m"), str(body.get("name") or ""))
-
-
-@app.post("/api/finetune/datasets", status_code=201)
-async def finetune_upload(file: UploadFile = File(...)):
-    try:
-        return await _ft_call(finetune.save_dataset, file.file, file.filename or "")
-    finally:
-        await file.close()
-
-
-@app.post("/api/finetune/datasets/new", status_code=201)
-async def finetune_new_dataset(body: dict = Body(...)):
-    return await _ft_call(finetune.create_dataset, str(body.get("name") or ""))
-
-
-@app.get("/api/finetune/datasets/{name}/rows")
-async def finetune_dataset_rows(name: str, offset: int = 0, limit: int = 50):
-    return await _ft_call(finetune.read_rows, name, offset, limit)
-
-
-@app.post("/api/finetune/datasets/{name}/rows")
-async def finetune_edit_rows(name: str, body: dict = Body(...)):
-    return await _ft_call(finetune.edit_rows, name, body)
-
-
-@app.post("/api/finetune/datasets/{name}/generate")
-async def finetune_generate_rows(name: str, body: dict = Body(...)):
-    import httpx
-    try:
-        return await dataset_gen.generate(name, str(body.get("brief") or ""), int(body.get("count") or 5),
-                                          str(body.get("system") or ""), float(body.get("temperature") or 0.9))
-    except LookupError as e:
-        raise HTTPException(404, str(e)) from e
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from e
-    except httpx.HTTPError as e:
-        raise HTTPException(502, f"Il modello locale non ha risposto: {e}") from e
-
-
-@app.delete("/api/finetune/datasets/{name}")
-async def finetune_delete_dataset(name: str):
-    await _ft_call(finetune.delete_dataset, name)
-    return {"ok": True}
-
-
 # ---------------------------------------------------------------- plugin
 def _plugin_view(record: dict) -> dict:
     statuses = {s["name"]: s["status"] for s in mcp_manager.status()}
@@ -2130,6 +2236,51 @@ async def mcp_save(cfg: dict = Body(...)):
     return {"servers": mcp_manager.status()}
 
 
+@app.get("/api/connectors")
+async def connectors_list():
+    statuses = {s["name"]: s for s in mcp_manager.status()}
+    return await asyncio.to_thread(connectors.listing, mcp_client.load_config(), statuses)
+
+
+@app.post("/api/connectors/{connector_id}")
+async def connectors_add(connector_id: str, body: dict = Body(default={})):
+    try:
+        name, spec = await asyncio.to_thread(connectors.build_spec, connector_id, body.get("values") or {})
+        existing = next((n for n, s in mcp_client.load_config()["mcpServers"].items()
+                         if connectors._installed(connectors.BY_ID[connector_id], s)), None)
+        await mcp_manager.configure(existing or name, add=spec)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return await connectors_list()
+
+
+@app.post("/api/connectors/{connector_id}/login")
+async def connectors_login(connector_id: str):
+    item = next((c for c in await connectors_list() if c["id"] == connector_id), None)
+    if not item or not item["installed"]:
+        raise HTTPException(404, "Aggiungi prima il connettore.")
+    spec = mcp_client.load_config()["mcpServers"].get(item["server"])
+    try:
+        await asyncio.to_thread(connectors.start_login, connector_id, spec)
+    except (ValueError, OSError) as e:
+        raise HTTPException(400, str(e)) from e
+    return {"ok": True}
+
+
+@app.delete("/api/connectors/{connector_id}")
+async def connectors_remove(connector_id: str):
+    item = next((c for c in await connectors_list() if c["id"] == connector_id), None)
+    if not item or not item["installed"]:
+        raise HTTPException(404, "Connettore non configurato.")
+    config = mcp_client.load_config()
+    config["mcpServers"].pop(item["server"], None)
+    try:
+        await mcp_manager.reload(config)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    return await connectors_list()
+
+
 @app.post("/api/mcp/reload")
 async def mcp_reload():
     await mcp_manager.reload(force=True)
@@ -2200,13 +2351,126 @@ async def browser_refresh():
     return await browser.state()
 
 
+@app.websocket("/api/shell/link")
+async def shell_link_ws(ws: WebSocket):
+    """Canale della shell desktop per le viste native del browser (autenticato con HMAC, vedi shell_link)."""
+    await shell_link.serve(ws)
+
+
+@app.get("/api/browser/settings")
+async def browser_settings_get():
+    return load_settings()["browser"]
+
+
+@app.put("/api/browser/settings")
+async def browser_settings_put(body: dict = Body(...)):
+    try:
+        patch = browser_policy.clean_patch(body)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    current = load_settings()["browser"]
+    return replace_setting("browser", {**current, **patch})["browser"]
+
+
+@app.get("/api/browser/stream")
+async def browser_stream():
+    """Vista dal vivo: frame JPEG dello screencast, navigazioni, download e blocchi."""
+    queue = browser.subscribe()
+
+    async def gen():
+        try:
+            yield {"data": json.dumps({"type": "state", **(await browser.state())}, ensure_ascii=False)}
+            while True:
+                event = await queue.get()
+                yield {"data": json.dumps(event, ensure_ascii=False)}
+        finally:
+            browser.unsubscribe(queue)
+    return EventSourceResponse(gen(), ping=15)
+
+
+@app.post("/api/browser/input")
+async def browser_input(body: dict = Body(...)):
+    try:
+        await browser.user_input(body)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(409, f"Il browser non ha accettato l'azione: {e}") from e
+    return {"ok": True}
+
+
+@app.post("/api/browser/selection")
+async def browser_selection(body: dict = Body(...)):
+    if not browser.page or browser.page.is_closed():
+        raise HTTPException(409, "Apri prima una pagina nel browser.")
+    return await browser.selection(body)
+
+
+@app.post("/api/browser/downloads/{did}")
+async def browser_download_decide(did: str, body: dict = Body(...)):
+    try:
+        return await browser.decide_download(did, "allow" if body.get("decision") == "allow" else "deny")
+    except KeyError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@app.get("/api/browser/history")
+async def browser_history_list(q: str = "", limit: int = 100):
+    return await asyncio.to_thread(browser_module.history, q, limit)
+
+
+@app.delete("/api/browser/history")
+async def browser_history_clear():
+    await asyncio.to_thread(browser_module.clear_history)
+    return {"ok": True}
+
+
 @app.post("/api/browser/{action}")
 async def browser_action(action: str):
-    if action == "back":
-        await browser.back()
-    elif action == "close":
-        await browser.close()
+    try:
+        if action == "back":
+            await browser.back()
+        elif action == "forward":
+            await browser.forward()
+        elif action == "reload":
+            await browser.reload()
+        elif action == "close":
+            await browser.close()
+        else:
+            raise HTTPException(404, "Azione sconosciuta")
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(409, str(e)) from e
     return await browser.state()
+
+
+# ---------------------------------------------------------------- shell desktop: identità e spegnimento
+_server = None  # uvicorn.Server, impostato da run()
+
+
+@app.get("/api/app/identity")
+async def app_identity_get(nonce: str = Query("")):
+    try:
+        return app_identity.identity(nonce)
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+
+@app.get("/api/app/shutdown-nonce")
+async def app_shutdown_nonce():
+    return {"nonce": app_identity.new_shutdown_nonce()}
+
+
+@app.post("/api/app/shutdown")
+async def app_shutdown(body: dict = Body(...)):
+    if not app_identity.check_shutdown(str(body.get("nonce", "")), str(body.get("proof", ""))):
+        raise HTTPException(403, "Richiesta di spegnimento non autorizzata.")
+    if _server is None:
+        raise HTTPException(409, "Spegnimento non disponibile in questa modalità.")
+    AppStatus.should_exit = True
+    _server.should_exit = True
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------- UI statica
@@ -2230,14 +2494,30 @@ async def spa(path: str):
 mimetypes.add_type("application/javascript", ".js")
 
 
+def _port(argv: list[str]) -> int:
+    """--port N o LUMEN_PORT hanno la precedenza su app_port (la shell sceglie una porta libera)."""
+    if "--port" in argv:
+        i = argv.index("--port")
+        if i + 1 < len(argv):
+            return int(argv[i + 1])
+    if os.environ.get("LUMEN_PORT"):
+        return int(os.environ["LUMEN_PORT"])
+    return int(load_settings().get("app_port", 8890))
+
+
 def run() -> None:
     """Server nel thread secondario, icona nella tray nel principale (su Windows). Con --no-tray solo il server."""
+    import atexit
     import sys
 
     import uvicorn
-    port = int(load_settings().get("app_port", 8890))
+    global _server
+    port = _port(sys.argv)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning",
                                            timeout_graceful_shutdown=5))
+    _server = server
+    app_identity.write_run_file(port)
+    atexit.register(app_identity.remove_run_file)
     if "--no-tray" in sys.argv or sys.platform != "win32":
         server.run()
         return

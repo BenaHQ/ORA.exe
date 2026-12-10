@@ -10,7 +10,9 @@ import { KnowledgePage, ProjectPage, SettingsPage, SkillsPage, ToolsPage } from 
 import MemoryPage from './MemoryPage'
 import SchedulesPage from './SchedulesPage'
 import PluginsPage from './PluginsPage'
-import FinetunePage from './FinetunePage'
+import LibraryPage from './LibraryPage'
+import ConnectorsPage from './ConnectorsPage'
+import { AreaTabs } from './areas'
 
 export default function App() {
   const { route, setPalette } = useApp()
@@ -35,7 +37,8 @@ export default function App() {
     case 'settings': page = <SettingsPage />; break
     case 'schedules': page = <SchedulesPage />; break
     case 'plugins': page = <PluginsPage />; break
-    case 'finetune': page = <FinetunePage />; break
+    case 'library': page = <LibraryPage />; break
+    case 'connectors': page = <ConnectorsPage />; break
     default: page = <ChatPage key="new-chat" chatId={null} />
   }
   return (
@@ -44,6 +47,7 @@ export default function App() {
         <Sidebar />
         <main className="main">
           {page.type !== ChatPage && <div className="mobile-sidebar-row"><MobileSidebarToggle /></div>}
+          {page.type !== ChatPage && <AreaTabs />}
           {page}
         </main>
         <Palette />

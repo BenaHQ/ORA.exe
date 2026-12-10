@@ -1,12 +1,12 @@
-import { useState } from 'react'
-import { Check, ChevronDown, LoaderCircle, Plug, Power, SlidersHorizontal } from 'lucide-react'
-import { useApp } from './store'
+import { useEffect, useState } from 'react'
+import { Check, ChevronDown, LoaderCircle, Plug, Power, Search, SlidersHorizontal, X } from 'lucide-react'
+import { AUTO_LOAD_MS, useApp } from './store'
 import { api, fmtBytes, fmtDiskGb } from './api'
 import { Popover, ProviderIcon, Seg } from './ui'
 import { LoadProgress, MemoryEstimate } from './ModelInfo'
 import { cliChoice, cliProvider } from './effort'
 import { apiCapabilities, apiSelection } from './endpoints'
-import { chooseLocalModel, engineLabel, isChatModel, localSelection, localValue, LOCAL_ENGINES } from './localModels'
+import { chooseLocalModel, engineLabel, engineListLoaded, engineModels, findLocalModel, localSelection, localValue, LOCAL_ENGINES } from './localModels'
 
 export async function loadModel(app, model, engine = 'llamacpp') {
   const { setEngine, toast, refreshEngine } = app
@@ -49,86 +49,157 @@ export function EnginePill() {
   )
 }
 
-export default function ModelPicker({ restricted = false }) {
+function AutoLoadChip() {
+  const { autoLoad, cancelAutoLoad, setEngine, refreshEngine, toast } = useApp()
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    if (!autoLoad) return
+    const iv = setInterval(() => setNow(Date.now()), 200)
+    return () => clearInterval(iv)
+  }, [autoLoad])
+  if (!autoLoad) return null
+  const remaining = Math.min(AUTO_LOAD_MS, Math.max(0, autoLoad.deadline - now))
+  const loadNow = async () => {
+    cancelAutoLoad()
+    try { setEngine(await api.post('/api/engine/load', { engine: autoLoad.engine, model_id: autoLoad.modelId })) } catch (e) {
+      toast(e.message, 'error'); refreshEngine()
+    }
+  }
+  return (
+    <div className="autoload-chip" role="status" title={`${autoLoad.name} si carica da solo se non cambi scelta`}>
+      <span className="autoload-ring" style={{ '--p': 1 - remaining / AUTO_LOAD_MS }} aria-hidden="true" />
+      <span>Carico tra {Math.ceil(remaining / 1000)} s</span>
+      <button type="button" className="autoload-now" onClick={loadNow}>Ora</button>
+      <button type="button" className="icon-btn sm" aria-label="Annulla il caricamento automatico" title="Annulla: il modello si caricherà al primo messaggio"
+        onClick={cancelAutoLoad}><X size={13} /></button>
+    </div>
+  )
+}
+
+function ModelMeta({ m, engineId }) {
+  if (engineId === 'extensa') {
+    return <div className="tiny muted picker-meta">{fmtBytes(m.size)} di pesi su SSD{m.load_time ? ` · pronto in ~${Math.round(m.load_time)} s` : ''}</div>
+  }
+  if (m.strata_catalog) return m.ngram_ssd > 0 ? <div className="tiny muted picker-meta">Tabella N-gram / PLE · {fmtDiskGb(m.ngram_ssd)} su disco</div> : null
+  return <MemoryEstimate est={m.estimate} compact />
+}
+
+export default function ModelPicker({ restricted = false, placement = 'top' }) {
   const app = useApp()
-  const { options, setOptions, engine, models, strataModels, strataModelsError, refreshStrataModels, providers, endpoints, nav } = app
+  const { options, setOptions, engine, strataModelsError, refreshStrataModels, refreshExtensaModels, providers, endpoints, nav, scheduleAutoLoad } = app
   const [open, setOpen] = useState(false)
   const [targetEngine, setTargetEngine] = useState(null)
+  const [query, setQuery] = useState('')
   const current = options.model || 'local'
   const selected = localSelection(current)
   const eid = targetEngine || selected?.engine || engine.engine || 'llamacpp'
   const baseEngine = selected?.engine || engine.engine || 'llamacpp'
-  const chatModels = eid === 'strata' ? strataModels : models.filter(isChatModel)
-  const selectedModel = (selected?.engine === 'strata' ? strataModels : models).find((m) => m.id === selected?.modelId)
-  const listLoaded = eid === 'strata' ? app.loaded.strataModels : app.loaded.models
-  let label, icon
+  const allModels = engineModels(app, eid)
+  const q = query.trim().toLowerCase()
+  const chatModels = q ? allModels.filter((m) => `${m.name} ${m.quant || ''}`.toLowerCase().includes(q)) : allModels
+  const selectedModel = findLocalModel(app, selected)
+  const listLoaded = engineListLoaded(app, eid)
+  const engineValue = localValue(engine.engine, engine.model_id)
+  const engineActive = ['ready', 'starting'].includes(engine.status)
+  let label, sub, icon
   const cur = cliProvider(options, providers)
   const remote = apiSelection(current, endpoints)
   if (remote) {
-    label = `${remote.endpoint?.name || 'Connessione API'} · ${remote.modelId}`
+    label = remote.modelId
+    sub = remote.endpoint?.name || 'Connessione API'
     icon = 'api'
   } else if (cur) {
     const ch = cliChoice(options, cur)
-    label = ch.entry && ch.entry.id ? `${cur.name} · ${ch.entry.label}` : cur.name
+    label = ch.entry && ch.entry.id ? ch.entry.label : cur.name
+    sub = ch.entry && ch.entry.id ? cur.name : ''
     icon = cur.id
   } else {
     label = selected
-      ? `${selectedModel?.name || (engine.model_id === selected.modelId ? engine.model_name : null) || 'Modello locale'} · ${engineLabel(selected.engine)}`
-      : engine.status === 'ready' || engine.status === 'starting' ? engine.model_name : 'Scegli un modello'
-    icon = 'local'
+      ? selectedModel?.name || (engine.model_id === selected.modelId ? engine.model_name : null) || 'Modello locale'
+      : engineActive ? engine.model_name : 'Scegli un modello'
+    sub = selected ? engineLabel(selected.engine) : engineActive ? engineLabel(engine.engine) : ''
+    icon = selected?.engine || (engineActive ? engine.engine : 'local')
+  }
+  const refresh = (id) => {
+    if (id === 'strata') refreshStrataModels()
+    if (id === 'extensa') refreshExtensaModels()
+  }
+  const counts = Object.fromEntries(LOCAL_ENGINES.map((e) => [e.value, engineModels(app, e.value).length]))
+  const pick = (m) => {
+    setOpen(false)
+    chooseLocalModel(app, m, eid)
+    const value = localValue(eid, m.id)
+    if (!(engineActive && engineValue === value) && !m.load_error) scheduleAutoLoad(eid, m)
   }
 
   return (
-    <div className="picker-anchor">
-      <button className="picker-btn" aria-expanded={open} aria-label="Scegli modello" title={label}
-        onClick={() => { setTargetEngine(null); if (!open && baseEngine === 'strata') refreshStrataModels(); setOpen(!open) }}>
+    <div className={`picker-anchor ${placement === 'composer' ? 'in-composer' : ''}`}>
+      <button className="picker-btn" aria-expanded={open} aria-label="Scegli modello" title={sub ? `${label} · ${sub}` : label}
+        onClick={() => { setTargetEngine(null); setQuery(''); if (!open) refresh(baseEngine); setOpen(!open) }}>
         <ProviderIcon id={icon} size={24} />
-        <span className="ellipsis">{label}</span>
+        <span className="picker-btn-text">
+          <span className="ellipsis">{label}</span>
+          {sub && <span className="picker-btn-sub ellipsis">{sub}</span>}
+        </span>
         <ChevronDown size={15} className="muted" />
       </button>
-      <Popover open={open} onClose={() => setOpen(false)} className="picker">
-        <div className="row picker-local-head">
-          <div className="menu-head grow">Modelli locali</div>
-          <Seg value={eid} options={LOCAL_ENGINES} onChange={(next) => {
-            setTargetEngine(next)
-            if (next === 'strata') refreshStrataModels()
-          }} />
+      <AutoLoadChip />
+      <Popover open={open} onClose={() => setOpen(false)} className={`picker ${placement === 'composer' ? 'up' : ''}`}>
+        <div className="menu-head">Modelli locali</div>
+        <div className="picker-engines" role="tablist" aria-label="Engine locale">
+          {LOCAL_ENGINES.map((e) => (
+            <button key={e.value} type="button" role="tab" aria-selected={eid === e.value}
+              className={`picker-engine ${eid === e.value ? 'on' : ''}`}
+              onClick={() => { setTargetEngine(e.value); setQuery(''); refresh(e.value) }}>
+              <ProviderIcon id={e.value} size={18} />
+              <span>{e.label}</span>
+              {counts[e.value] > 0 && <span className="picker-count">{counts[e.value]}</span>}
+              {engine.engine === e.value && engineActive && <span className={`dot ${engine.status === 'ready' ? 'green' : 'yellow'}`} />}
+            </button>
+          ))}
         </div>
+        {allModels.length > 5 && <div className="picker-search">
+          <Search size={14} className="muted" />
+          <input autoFocus value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Cerca un modello" aria-label="Cerca un modello" />
+        </div>}
         {eid === 'strata' && strataModelsError && <div className="small muted picker-local-hint" role="status">{strataModelsError}</div>}
         {!chatModels.length && <div className="small muted picker-local-hint">
-          {!listLoaded ? 'Lettura dei modelli…' : eid === 'strata'
+          {!listLoaded ? 'Lettura dei modelli…' : q ? 'Nessun modello corrisponde alla ricerca.' : eid === 'strata'
             ? 'Nessun modello Strata disponibile. Cerca una variante compatibile nell’Hub.'
-            : 'Nessun GGUF trovato. Scaricane uno dall’Hub.'}
+            : eid === 'extensa' ? 'Nessun modello trovato nella cartella models di Extensa.'
+              : 'Nessun GGUF trovato. Scaricane uno dall’Hub.'}
         </div>}
-        {chatModels.map((m) => {
-          const value = localValue(eid, m.id)
-          const loaded = value === localValue(engine.engine, engine.model_id) && ['ready', 'starting'].includes(engine.status)
-          const sel = current === value || (loaded && current === 'local')
-          return (
-            <button type="button" key={m.id} aria-pressed={sel} className={`menu-item picker-item ${sel ? 'sel' : ''}`} onClick={() => {
-              setOpen(false)
-              chooseLocalModel(app, m, eid)
-            }}>
-              <ProviderIcon id="local" />
-              <div className="grow">
-                <div className="ellipsis" style={{ fontWeight: 500 }}>{m.name}</div>
-                <div className="tiny muted row" style={{ gap: 6 }}>
-                  {m.size > 0 && <span>{m.strata_catalog ? `${fmtDiskGb(m.size)} di pesi` : fmtBytes(m.size)}</span>}
-                  {m.is_moe && <span className="badge violet" style={{ height: 16 }}>MoE</span>}
-                  {(m.vision || m.mmproj) && <span className="badge blue" style={{ height: 16 }}>Visione</span>}
-                  {loaded && <span className="badge green" style={{ height: 16 }}>{engine.status === 'ready' ? 'Caricato' : 'In caricamento'}</span>}
+        <div className="picker-list">
+          {chatModels.map((m) => {
+            const value = localValue(eid, m.id)
+            const loaded = value === engineValue && engineActive
+            const sel = current === value || (loaded && current === 'local')
+            return (
+              <button type="button" key={m.id} aria-pressed={sel} disabled={Boolean(m.load_error)} title={m.load_error || ''}
+                className={`menu-item picker-item ${sel ? 'sel' : ''}`} onClick={() => pick(m)}>
+                <div className="grow picker-item-body">
+                  <div className="row picker-item-title">
+                    <span className="ellipsis">{m.name}</span>
+                    {loaded && <span className={`dot ${engine.status === 'ready' ? 'green' : 'yellow'}`} title={engine.status === 'ready' ? 'Caricato' : 'In caricamento'} />}
+                  </div>
+                  <div className="tiny muted row picker-badges">
+                    {m.size > 0 && eid !== 'extensa' && <span>{m.strata_catalog ? `${fmtDiskGb(m.size)} di pesi` : fmtBytes(m.size)}</span>}
+                    {m.quant && eid === 'extensa' && <span className="badge">{m.quant}</span>}
+                    {m.is_moe && <span className="badge violet">MoE</span>}
+                    {(m.vision || m.mmproj) && <span className="badge blue">Visione</span>}
+                    {m.draft && <span className="badge green">DFlash2</span>}
+                    {m.load_error && <span className="badge red">Incompleto</span>}
+                  </div>
+                  {loaded && engine.status === 'starting' ? <LoadProgress engine={engine} compact /> : <ModelMeta m={m} engineId={eid} />}
                 </div>
-                {loaded && engine.status === 'starting' ? <LoadProgress engine={engine} compact />
-                  : m.strata_catalog ? (m.ngram_ssd > 0 && <div className="tiny muted">Tabella N-gram / PLE · {fmtDiskGb(m.ngram_ssd)} su disco</div>)
-                    : <MemoryEstimate est={m.estimate} compact />}
-              </div>
-              {sel && <Check size={16} className="muted" />}
-            </button>
-          )
-        })}
-        {chatModels.length > 0 && <div className="tiny muted picker-local-hint">Il modello viene caricato quando invii un messaggio.</div>}
+                {sel && <Check size={16} className="picker-check" />}
+              </button>
+            )
+          })}
+        </div>
+        {chatModels.length > 0 && <div className="tiny faint picker-local-hint">Si carica da solo {AUTO_LOAD_MS / 1000} s dopo la scelta, oppure al primo messaggio.</div>}
         <div className="menu-sep" />
-        <div className="menu-head">Modelli via API</div>
+        <div className="menu-head">Connessioni API</div>
         {endpoints.map((endpoint) => (
           <div key={endpoint.id}>
             <div className="picker-group" title={endpoint.base_url}><Plug size={15} /> <span className="ellipsis">{endpoint.name}</span></div>
@@ -199,6 +270,8 @@ export default function ModelPicker({ restricted = false }) {
         })}
         <div className="menu-sep" />
         <button className="menu-item" onClick={() => { setOpen(false); nav(eid === 'strata' ? '/models/strata' : '/models') }}>Sfoglia e scarica modelli…</button>
+        {selected && <button className="menu-item" onClick={() => { setOpen(false); nav(`/engine/${selected.modelId}`) }}>
+          <SlidersHorizontal size={15} /> Impostazioni dell’engine per questo modello</button>}
       </Popover>
     </div>
   )

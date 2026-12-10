@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from . import db, embeddings, media_clips, pdf_ocr, semantic_index
+from . import db, embeddings, media_clips, office, pdf_ocr, semantic_index
 from .config import DATA_DIR
 
 UPLOADS_DIR = DATA_DIR / "uploads"
@@ -108,11 +108,14 @@ def extract_text(path: Path) -> str:
     if ext == ".docx":
         import docx
         d = docx.Document(str(path))
-        parts = [p.text for p in d.paragraphs]
+        # il testo dentro le revisioni di Word (w:ins) sfugge a p.text: lo legge office.paragraph_text
+        parts = [office.paragraph_text(p) for p in d.paragraphs if not office.paragraph_deleted(p)]
         for t in d.tables:
             for r in t.rows:
-                parts.append(" | ".join(c.text for c in r.cells))
-        return "\n".join(parts)
+                parts.append(" | ".join("\n".join(office.paragraph_text(p) for p in c.paragraphs) for c in r.cells))
+        return "\n".join(parts) + office.comments_text(d)
+    if ext in office.OFFICE_EXT:
+        return office.extract_text(path)
     if ext in (".html", ".htm"):
         import trafilatura
         raw = path.read_text("utf-8", errors="replace")
@@ -219,7 +222,7 @@ def ingest(path: Path, name: str, project_id: str | None, *, verify_project: boo
 
 def ingest_upload(source: BinaryIO, name: str, project_id: str | None) -> dict:
     suffix = Path(name).suffix.lower()
-    if suffix and suffix not in TEXT_EXT | {".pdf", ".docx"} | embeddings.IMAGE_EXT | media_clips.MIME.keys():
+    if suffix and suffix not in TEXT_EXT | {".pdf"} | office.OFFICE_EXT | embeddings.IMAGE_EXT | media_clips.MIME.keys():
         raise ValueError(f"Formato non supportato: {suffix}")
     UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
     dest: Path | None = None
@@ -296,7 +299,8 @@ def _fts_query(q: str) -> str:
     return " OR ".join(f'"{w}"' for w in words)
 
 
-def _lexical(query: str, project_id: str | None, k: int, *, all_projects: bool) -> list[dict]:
+def _lexical(query: str, project_id: str | None, k: int, *, all_projects: bool,
+             media: semantic_index.MediaFilter) -> list[dict]:
     fq = _fts_query(query)
     if not fq:
         return []
@@ -307,9 +311,9 @@ def _lexical(query: str, project_id: str | None, k: int, *, all_projects: bool) 
            "LEFT JOIN document_pages AS p ON p.doc_id = c.doc_id AND p.ord = c.ord "
            "LEFT JOIN document_media AS m ON m.doc_id = c.doc_id AND m.ord = c.ord")
     params: list = [fq]
-    if not all_projects:
-        sql += f" WHERE {semantic_index.PROJECT_SCOPE}"
-        params.append(project_id or "")
+    scope, scope_args = semantic_index.search_scope(project_id, all_projects, media)
+    sql += " WHERE 1=1" + scope
+    params.extend(scope_args)
     sql += " ORDER BY c.score, c.doc_id, c.ord LIMIT ?"
     params.append(k)
     with closing(db.connect()) as c:
@@ -317,15 +321,26 @@ def _lexical(query: str, project_id: str | None, k: int, *, all_projects: bool) 
 
 
 def search(query: str, project_id: str | None = None, k: int = 6, *,
-           all_projects: bool = False, lexical_only: bool = False) -> list[dict]:
+           all_projects: bool = False, lexical_only: bool = False, media: semantic_index.MediaFilter = "all") -> list[dict]:
+    return search_report(query, project_id, k, all_projects=all_projects, lexical_only=lexical_only, media=media)["hits"]
+
+
+def search_report(query: str | dict, project_id: str | None = None, k: int = 6, *,
+                  all_projects: bool = False, lexical_only: bool = False, media: semantic_index.MediaFilter = "all") -> dict:
+    if isinstance(query, dict):
+        hits, state = semantic_index.search(query, project_id, k, all_projects=all_projects, media=media)
+        return {"method": semantic_index.reference_modality(query), "semantic": state, "hits": [
+            {"score": 0.0, **{key: value for key, value in hit.items() if key != "chunk_id"}} for hit in hits
+        ]}
     if not query.strip() or k <= 0:
-        return []
-    lexical = _lexical(query, project_id, k, all_projects=all_projects)
+        return {"method": "lexical", "semantic": "not_requested", "hits": []}
+    lexical = _lexical(query, project_id, k, all_projects=all_projects, media=media)
     if lexical_only or not any(char.isalnum() for char in query):
-        return lexical
-    semantic = semantic_index.search(query, project_id, k, all_projects=all_projects)
+        return {"method": "lexical", "semantic": "not_requested", "hits": lexical}
+    semantic, state = semantic_index.search(query, project_id, k, all_projects=all_projects, media=media)
+    method = "hybrid" if state == "ready" else "lexical"
     if not semantic:
-        return lexical
+        return {"method": method, "semantic": state, "hits": lexical}
     combined: dict[tuple[str, int], dict] = {}
     weights: dict[tuple[str, int], float] = {}
     semantic_weight = 1.10 if semantic[0]["similarity"] >= 0.72 else 0.95
@@ -341,4 +356,5 @@ def search(query: str, project_id: str | None = None, k: int = 6, *,
             hit.setdefault("score", 0.0)
             combined[key] = hit
             weights[key] = weights.get(key, 0.0) + weight / (12 + rank)
-    return [combined[key] for key in sorted(combined, key=weights.__getitem__, reverse=True)[:k]]
+    hits = [combined[key] for key in sorted(combined, key=weights.__getitem__, reverse=True)[:k]]
+    return {"method": method, "semantic": state, "hits": hits}

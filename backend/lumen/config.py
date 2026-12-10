@@ -29,9 +29,22 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "engines": {
         "llamacpp": {"binary": "", "port": 8091},
         "strata": {"binary": "", "port": 8092},
+        "extensa": {"binary": "", "models_dir": "", "port": 8093},
     },
     "permissions": {"mode": "ask", "tools": {}},
     "cli": {"codex_approvals_in_chat": False},
+    # Browser integrato: permessi dell'agente (default + eccezioni per sito), come "Browser use" di Unsloth.
+    "browser": {
+        "sites": {"default": "allow", "exceptions": {}},  # allow | ask | block, chiave = dominio
+        "actions": "ask",            # accessi, invio form, invia/compra/elimina: ask | allow
+        "downloads": "ask",          # allow | ask | block
+        "unlabelled_clicks": "ask",  # clic su aree senza controllo con nome: allow | ask | block
+        "history": "ask",            # lettura cronologia da parte del modello: ask | allow | never
+        "scripts": "ask",            # ask | never (mai consentiti senza conferma)
+        "open_files": True,          # apri gli allegati nel pannello accanto alla chat
+        "engine": "native",          # native: vista WebView2 della shell desktop; legacy: Playwright (ripiego)
+        "save_searches": False,      # salvare i termini delle ricerche nella cronologia di Lumen
+    },
     "search": {"provider": "ddgs", "max_results": 6, "region": "it-it", "brave_key_env": "BRAVE_SEARCH_API_KEY"},
     "chat": {
         "system_prompt": "",
@@ -39,6 +52,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "max_tool_rounds": 12,
     },
     "theme": "dark",
+    # Stile aziendale dei documenti Office creati dal modello (vuoto = stile predefinito di Lumen).
+    "office": {"company": "", "accent": "", "font": "", "footer": "", "logo": "", "theme": ""},
 }
 
 _lock = threading.Lock()
@@ -74,6 +89,22 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
         staged.write_text(json.dumps(merged, indent=2, ensure_ascii=False), "utf-8")
         staged.replace(SETTINGS_PATH)
     return merged
+
+
+def replace_setting(key: str, value: Any) -> dict[str, Any]:
+    """Sostituisce per intero una sezione (save_settings unisce e non può togliere chiavi annidate)."""
+    with _lock:
+        try:
+            saved = json.loads(SETTINGS_PATH.read_text("utf-8"))
+            if not isinstance(saved, dict):
+                saved = {}
+        except (OSError, ValueError):
+            saved = {}
+        saved[key] = value
+        staged = SETTINGS_PATH.with_suffix(".tmp")
+        staged.write_text(json.dumps(saved, indent=2, ensure_ascii=False), "utf-8")
+        staged.replace(SETTINGS_PATH)
+        return _merge(DEFAULT_SETTINGS, saved)
 
 
 def find_llama_server() -> str | None:

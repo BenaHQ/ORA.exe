@@ -16,6 +16,7 @@ const PROTOCOLS = {
   openai: { label: 'Compatibile con OpenAI', url: '', key: '', placeholder: 'http://127.0.0.1:1234/v1' },
   anthropic: { label: 'Anthropic Messages', url: 'https://api.anthropic.com/v1', key: 'ANTHROPIC_API_KEY' },
   gemini: { label: 'Gemini GenerateContent', url: 'https://generativelanguage.googleapis.com/v1beta', key: 'GEMINI_API_KEY' },
+  ollama: { label: 'Ollama', url: 'http://127.0.0.1:11434', key: '' },
 }
 
 function EndpointForm({ entry, onClose, onSave }) {
@@ -36,12 +37,12 @@ function EndpointForm({ entry, onClose, onSave }) {
   ) }
   const term = query.trim().toLocaleLowerCase()
   const matches = found?.filter((item) => !term || item.id.toLocaleLowerCase().includes(term) || item.label?.toLocaleLowerCase().includes(term))
-  const updateProfile = (patch) => setDraft((d) => {
-    const body = Object.fromEntries(Object.entries(d.model_overrides).filter(([id]) => id !== activeModel))
-    const current = modelOverrides(d, activeModel)
+  const updateProfile = (patch, modelId = activeModel) => setDraft((d) => {
+    const body = Object.fromEntries(Object.entries(d.model_overrides).filter(([id]) => id !== modelId))
+    const current = modelOverrides(d, modelId)
     if (patch != null) {
       const profile = Object.fromEntries(Object.entries({ ...current, ...patch }).filter(([, value]) => value != null))
-      if (Object.keys(profile).length) return { ...d, model_overrides: { ...body, [activeModel]: profile } }
+      if (Object.keys(profile).length) return { ...d, model_overrides: { ...body, [modelId]: profile } }
     }
     return { ...d, model_overrides: body }
   })
@@ -76,6 +77,7 @@ function EndpointForm({ entry, onClose, onSave }) {
     const next = PROTOCOLS[protocol]
     setDraft((d) => ({
       ...d, protocol, key_env: next.key, base_url: next.url, max_output_tokens: 0, output_token_parameter: 'max_tokens',
+      name: d.name || (protocol === 'ollama' ? next.label : ''),
     }))
     setFound(null)
     setError('')
@@ -126,7 +128,10 @@ function EndpointForm({ entry, onClose, onSave }) {
                 return <button type="button" className="menu-item" key={m.id}
                   aria-label={`${exists ? 'Configura' : 'Aggiungi'} ${m.id}`}
                   onClick={() => {
-                    if (!exists) setIds([...modelIds, m.id].join('\n'))
+                    if (!exists) {
+                      setIds([...modelIds, m.id].join('\n'))
+                      if (draft.protocol === 'ollama' && m.profile && !modelOverrides(draft, m.id)) updateProfile(m.profile, m.id)
+                    }
                     setProfileModel(m.id)
                   }}>
                   {!exists && <Plus size={14} />}

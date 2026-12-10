@@ -5,8 +5,9 @@ import asyncio
 import hashlib
 import json
 import time
+from collections import Counter
 from collections.abc import Callable
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, suppress
 from datetime import datetime
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -15,10 +16,11 @@ import httpx
 from pydantic import ValidationError
 
 from . import api_endpoints, attachment_context, audio_transcription, clarifications, cli_providers, db, folder_access, guard, image_generation, memory, rag, skills, tools, turn_journal, web_tools, workspace
-from . import project_instructions, semantic_index
+from . import browser_policy, project_instructions, semantic_index
+from .browser import browser as browser_engine
 from .config import load_settings, save_settings
-from .conversation_context import (CLI_HANDOFF_CHARS, SUMMARY_HISTORY_RULE, SUMMARY_INSTRUCTIONS,
-                                   summary_batches, summary_limits, transcript, user_text)
+from .conversation_context import (CLI_HANDOFF_CHARS, SUMMARY_HISTORY_RULE, SUMMARY_INSTRUCTIONS, TOOL_HISTORY_RULE,
+                                   summary_batches, summary_limits, tool_reference, transcript, user_text)
 from .engines import local_selection, manager
 from .evidence import Evidence, file_link
 
@@ -83,6 +85,7 @@ async def recall_memory[T](lookup: Callable[[str, str | None], T], query: str, p
 
 
 RUNS: dict[str, Run] = {}
+BROWSER_APPROVAL_TIMEOUT = 120  # secondi: poi la richiesta scade, come in Unsloth
 COMPACTING: set[str] = set()
 BRANCHING: set[str] = set()
 RESTORING: dict[str, Path] = {}
@@ -94,6 +97,12 @@ class BusyChat(RuntimeError):
 
 def busy(chat_id: str) -> bool:
     return chat_id in RUNS or chat_id in COMPACTING or chat_id in BRANCHING or chat_id in RESTORING
+
+
+def _target_engine(target: dict):
+    from .browser import legacy_browser
+    from .native_engine import native
+    return native if target.get("engine") == "native" else legacy_browser
 
 
 def reserve_run(chat_id: str) -> Run:
@@ -123,6 +132,7 @@ def stop(chat_id: str) -> None:
     run = RUNS.get(chat_id)
     if run:
         run.cancel.set()
+        browser_engine.cancel()  # le azioni del browser in attesa o in corso non inviano più input
         close_run(run)
 
 
@@ -268,7 +278,26 @@ def system_prompt(chat: dict, project: dict | None, opts: dict, *, include_time:
                          "e cita i collegamenti Markdown restituiti per gli estratti effettivamente usati.")
     if "browser_open" in tool_names:
         parts.append("Per navigare usa browser_open, poi browser_click/browser_type con i numeri [ref] dello snapshot. "
-                     "Non inserire mai password, codici o dati di pagamento: chiedi all'utente di farlo lui.")
+                     "L'utente vede il browser dal vivo nel pannello accanto alla chat e può intervenire. "
+                     "Usa browser_screenshot quando l'aspetto della pagina conta (grafici, mappe, layout) o lo snapshot non basta. "
+                     "Accessi, invii di moduli, acquisti ed eliminazioni possono richiedere l'approvazione dell'utente: "
+                     "se un'azione viene negata o scade, non aggirarla. Non inserire mai password, codici, dati di pagamento "
+                     "e non caricare file: chiedi all'utente di farlo lui dal pannello, poi continua. "
+                     "Il browser apre solo siti pubblici (niente localhost, rete privata o file locali). "
+                     + ("Per cercare usa web_search e apri nel browser solo le pagine dei risultati, non i motori di ricerca. "
+                        if "web_search" in tool_names else "")
+                     + "Se una pagina mostra una verifica anti-bot o un CAPTCHA, non provare a superarla: chiedi all'utente "
+                     "di completarla nel pannello e continua quando te lo dice, oppure usa un'altra fonte.")
+    if "create_document" in tool_names:
+        parts.append("Quando l'utente chiede un documento, un foglio di calcolo o una presentazione, consegna un file vero con "
+                     "create_document (.docx), create_spreadsheet (.xlsx) o create_presentation (.pptx) invece di incollare "
+                     "tutto in chat; nella risposta riassumi in breve cosa contiene. Quando in una presentazione ci sono numeri da confrontare "
+                     "o un andamento, usa una diapositiva con layout chart (grafico vero, con i numeri reali) invece di un elenco di cifre; in una relazione Word usa un blocco ```chart. Per leggere file Excel e PowerPoint usa read_file. "
+                     "Per cambiare un Excel, un Word o un PowerPoint esistente usa edit_spreadsheet, edit_document o edit_presentation invece di ricrearli (per contratti o testi da far approvare usa edit_document con track_changes, così le modifiche restano revisioni di Word, e spiega le scelte con commenti a margine); per un riepilogo per cliente, mese, categoria e simili (tabella pivot) usa edit_spreadsheet con op pivot, che crea un foglio con formule collegate ai dati e un grafico, invece di sommare a mano; per evidenziare righe o valori (scadenze passate, importi oltre una soglia, duplicati) usa op highlight, che resta valida quando i dati cambiano, e per limitare le scelte di una colonna op dropdown;per vedere cosa cambia tra due versioni usa compare_documents (testi) o compare_spreadsheets (Excel e CSV); per lettere, contratti o attestati "
+                     "da un modello con {{campi}} usa fill_template (anche in serie da un elenco); per un'email prepara una bozza "
+                     "con create_email_draft, che l'utente rivede e invia da sé; per una riunione o una scadenza prepara l'invito con "
+                     "create_calendar_event.Per i PDF usa combine_pdfs, split_pdf ed edit_pdf "
+                     "(moduli da compilare dopo pdf_form_fields, pagine, numeri di pagina, timbri, password).")
     if "ask_user" in tool_names:
         parts.append("Quando manca una scelta o un'informazione decisiva, usa ask_user per chiedere chiarimenti. "
                      "La risposta dello strumento contiene le risposte dell'utente o indica che ha saltato la richiesta.")
@@ -363,11 +392,27 @@ def build_extras(content: str, attachments: list[dict], root, *, project: dict |
     return "\n\n".join(parts), shown, skill_slug
 
 
-def to_openai(msgs: list[dict], *, tool_messages: bool = True, vision: bool = True,
-              native: bool = False) -> list[dict]:
+def to_openai(msgs: list[dict], *, tool_messages: bool = True, vision: bool = True, native: bool = False,
+              selection: str | None = None, available_tools: set[str] | None = None,
+              current_user_id: str | None = None, converted: list[dict] | None = None) -> list[dict]:
     out = []
-    for m in msgs:
+
+    def reference(result, call=None):
+        message = {"role": "user", "content": tool_reference(result, call)}
+        if converted is not None:
+            converted.append(message)
+        out.append(message)
+
+    index = 0
+    in_current_turn = False
+    # Solo l'ultimo screenshot del browser resta come immagine: i precedenti occuperebbero il contesto.
+    last_shot = next((m.get("id") or id(m) for m in reversed(msgs)
+                      if m["role"] == "tool" and (m.get("meta") or {}).get("images")), None)
+    while index < len(msgs):
+        m = msgs[index]
+        index += 1
         if m["role"] == "user":
+            in_current_turn = bool(current_user_id and m.get("id") == current_user_id)
             imgs = (m.get("meta") or {}).get("images") or []
             if imgs and vision:
                 content = [{"type": "text", "text": user_text(m)}] + [
@@ -378,39 +423,70 @@ def to_openai(msgs: list[dict], *, tool_messages: bool = True, vision: bool = Tr
                     content += f"\n\n[Immagini nel messaggio: {len(imgs)}]"
             out.append({"role": "user", "content": content})
         elif m["role"] == "assistant":
+            results = []
+            while index < len(msgs) and msgs[index]["role"] == "tool":
+                results.append(msgs[index])
+                index += 1
+            calls = m.get("tool_calls") or []
+            by_id = {call["id"]: call for call in calls}
+            call_counts = Counter(call["id"] for call in calls)
+            result_counts = Counter(result.get("tool_call_id") for result in results)
+            previous = message_selection(m)
+            same_model = not selection or not previous or previous == selection
+            forward = [call for call in calls if tool_messages and same_model
+                       and call_counts[call["id"]] == result_counts[call["id"]] == 1
+                       and (in_current_turn or available_tools is None or call["name"] in available_tools)]
+            wire = m.get("_native") if native and same_model else None
+            native_ok = wire and wire.get("calls") == [call["id"] for call in calls] and len(forward) == len(calls)
+            if native and not native_ok:
+                forward = []
             msg: dict[str, Any] = {"role": "assistant", "content": m["content"] or ""}
-            if tool_messages and m.get("tool_calls"):
-                msg["tool_calls"] = [{"id": t["id"], "type": "function",
-                                      "function": {"name": t["name"], "arguments": t.get("arguments") or "{}"}}
-                                     for t in m["tool_calls"]]
-            if native and m.get("_native"):
-                msg["_native"] = m["_native"]
-            if msg["content"] or tool_messages or msg.get("_native"):
+            if forward:
+                msg["tool_calls"] = [{"id": call["id"], "type": "function", "function": {
+                    "name": call["name"], "arguments": call.get("arguments") or "{}",
+                }} for call in forward]
+            if native_ok:
+                msg["_native"] = wire
+            if msg["content"] or forward or native_ok:
                 out.append(msg)
-        elif m["role"] == "tool":
-            if tool_messages:
-                msg = {"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]}
+            forwarded = {call["id"] for call in forward}
+            for result in results:
+                if result.get("tool_call_id") not in forwarded:
+                    continue
+                item = {"role": "tool", "tool_call_id": result["tool_call_id"], "content": result["content"]}
                 if native:
-                    msg["name"] = m["name"]
-                    msg["is_error"] = m.get("meta", {}).get("status") in ("denied", "error")
-                out.append(msg)
-            else:
-                if m.get("meta", {}).get("user_input"):
-                    out.append({"role": "user", "content": f"Risposta dell'utente alla richiesta di chiarimento:\n{m['content']}"})
-                else:
-                    out.append({"role": "assistant", "content": f"[Risultato precedente di {m['name']}]\n{m['content'][:1500]}"})
-    # rimuove tool_call orfane (es. turno interrotto) che alcuni template rifiutano
-    ids = set()
-    for m in reversed(out):
-        if m["role"] == "tool":
-            ids.add(m["tool_call_id"])
-            continue
-        if m.get("tool_calls"):
-            m["tool_calls"] = [t for t in m["tool_calls"] if t["id"] in ids]
-            if not m["tool_calls"]:
-                m.pop("tool_calls")
-        ids.clear()
-    return [m for m in out if m["role"] != "assistant" or m["content"] or m.get("tool_calls") or m.get("_native")]
+                    item["name"] = result["name"]
+                    item["is_error"] = result.get("meta", {}).get("status") in ("denied", "error")
+                out.append(item)
+            shots = [u for result in results if result.get("tool_call_id") in forwarded
+                     and (result.get("id") or id(result)) == last_shot
+                     for u in (result.get("meta") or {}).get("images") or []]
+            if shots and vision:
+                out.append({"role": "user", "content": [
+                    {"type": "text", "text": "(Screenshot del browser restituito dallo strumento qui sopra.)"},
+                    *({"type": "image_url", "image_url": {"url": u}} for u in shots)]})
+            for result in results:
+                if result.get("tool_call_id") not in forwarded:
+                    call_id = result.get("tool_call_id")
+                    reference(result, by_id.get(call_id) if call_counts[call_id] == 1 else None)
+        elif m["role"] == "tool":
+            reference(m)
+    return out
+
+
+def message_selection(message: dict) -> str | None:
+    meta = message.get("meta") or {}
+    return (meta.get("context") or {}).get("selection") or meta.get("selection")
+
+
+def previous_model(chat_id: str, selection: str) -> dict | None:
+    row = db.row("SELECT meta FROM messages WHERE chat_id=? AND role='assistant' AND active=1 "
+                 "ORDER BY created DESC, rowid DESC LIMIT 1", (chat_id,))
+    meta = db.jloads((row or {}).get("meta"), {})
+    previous = message_selection({"meta": meta})
+    if previous and previous != selection:
+        return {"selection": previous, "model": (meta.get("context") or {}).get("model") or meta.get("model") or previous}
+    return None
 
 
 def estimate_message_tokens(message: dict) -> int:
@@ -595,6 +671,8 @@ def reasoning_payload(opts: dict, state: dict) -> dict:
     out: dict[str, Any] = {"chat_template_kwargs": kw}
     if state.get("engine") == "strata":
         out["reasoning_effort"] = "none" if effort == "off" else (effort or "high")
+    elif state.get("engine") == "extensa":
+        out = {"reasoning_effort": "off" if effort == "off" else kw.get("reasoning_effort") or caps.get("default") or "low"}
     return out
 
 
@@ -625,6 +703,9 @@ async def run_turn(chat_id: str, content: str, images: list[str], opts: dict,
         project = db.row("SELECT * FROM projects WHERE id=?", (chat["project_id"],)) if chat["project_id"] else None
         model = opts.get("model") or "local"
         check_planning_model(model, opts)
+        remote_worker = db.row("SELECT 1 FROM remote_worker_jobs WHERE id=?", (chat_id,)) is not None
+        if model.startswith("cli:") and remote_worker:
+            raise ValueError("I turni remoti di Lumen usano modelli locali o API.")
         folder_access.check_model(model, project)
         api_model = api_endpoints.selected(model) if model.startswith("api:") else None
         is_local = api_model is None and not model.startswith("cli:")
@@ -727,7 +808,7 @@ async def run_turn(chat_id: str, content: str, images: list[str], opts: dict,
             try:
                 after = await asyncio.to_thread(workspace.snapshot, root, accept=accept)
                 n = await asyncio.to_thread(workspace.record_changes, chat_id, root, before, after,
-                                            isolated=run.isolated_workspace)
+                                            isolated=run.isolated_workspace, capture_results=remote_worker)
                 if n:
                     yield {"type": "files_changed", "count": n}
                     from . import auto_review  # revisione automatica, se attiva per la chat
@@ -744,6 +825,18 @@ async def run_turn(chat_id: str, content: str, images: list[str], opts: dict,
             RUNS.pop(chat_id, None)
         await stack.aclose()
     yield {"type": "end"}
+
+
+def accumulate_tool_calls(calls: dict, fragments: list[dict]) -> None:
+    for fragment in fragments:
+        slot = calls.setdefault(fragment.get("index", 0), {"id": "", "name": "", "arguments": ""})
+        if fragment.get("id"):
+            slot["id"] = fragment["id"]
+        fn = fragment.get("function") or {}
+        if fn.get("name"):
+            slot["name"] += fn["name"]
+        if fn.get("arguments"):
+            slot["arguments"] += fn["arguments"]
 
 
 def last_user_request(chat_id: str) -> str:
@@ -770,6 +863,12 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
         native_scope = api_endpoints.native_key(endpoint, model)
         n_ctx = context_limit = caps.context_tokens
         generation = {"stream_options": {"include_usage": True}} if caps.include_usage and endpoint.protocol == "openai" else {}
+        effort = opts.get("effort")
+        if endpoint.protocol == "ollama" and isinstance(effort, str) and effort.startswith("ollama:"):
+            with suppress(json.JSONDecodeError):
+                think = json.loads(effort[7:])
+                if isinstance(think, (bool, str)) and think in (caps.thinking_values or []):
+                    generation["think"] = think
         identity = {"model": f"{model} · {endpoint.name}", "engine": "api", "selection": f"api:{endpoint.id}:{model}"}
     else:
         endpoint = None
@@ -797,6 +896,8 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
         invoked = None
     mode = opts.get("permission_mode")
     specs = tools.available_specs(groups, mode, project=project, invoked_skill=invoked, planning=ctx.planning)
+    if db.row("SELECT 1 FROM remote_worker_jobs WHERE id=?", (chat_id,)):
+        specs = [spec for spec in specs if tools.risk_of(spec["function"]["name"]) != "exec"]
     available = {s["function"]["name"] for s in specs}
     ctx.mcp_bindings = tools.mcp_manager.bindings(available)
     settings = load_settings()
@@ -809,21 +910,29 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
     hits = await attachment_hits(chat_id, latest, run) if latest else []
     if run.cancel.is_set():
         return
+    handoff = previous_model(chat_id, identity["selection"])
 
-    def prompt_messages(chat: dict) -> tuple[list[dict], dict[str, int]]:
+    def prompt_messages(chat: dict) -> tuple[list[dict], dict[str, int], int]:
         sys = system_prompt(chat, project, opts, tool_names=available, memory_context=recalled.text,
                             project_guidance=run.project_guidance)
         summary = chat.get("summary")
-        msgs = [{"role": "system", "content": sys + ("\n\n" + SUMMARY_HISTORY_RULE if summary else "")}]
-        if summary:
-            msgs.append({"role": "user", "content": "Riassunto della cronologia (riferimento):\n" + summary})
         transcript_messages = history(chat_id, native_scope=native_scope)
         if approved_id := latest_meta.get("plan_message_id"):
             transcript_messages = [m for m in transcript_messages if m["id"] != approved_id]
+        converted = []
         transcript = to_openai(
             transcript_messages, tool_messages=model_tools,
             vision=caps is None or caps.vision, native=native_scope is not None,
+            selection=identity["selection"], available_tools=available, current_user_id=latest.get("id"),
+            converted=converted,
         )
+        if summary:
+            sys += "\n\n" + SUMMARY_HISTORY_RULE
+        if converted:
+            sys += "\n\n" + TOOL_HISTORY_RULE
+        msgs = [{"role": "system", "content": sys}]
+        if summary:
+            msgs.append({"role": "user", "content": "Riassunto della cronologia (riferimento):\n" + summary})
         memory_tokens = len(recalled.text) // 3
         parts = {"instructions": estimate_message_tokens(msgs[0]) - memory_tokens, "memory": memory_tokens,
                  "summary": estimate_message_tokens(msgs[1]) if summary else 0,
@@ -831,7 +940,11 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
         for message in transcript:
             key = "tool_results" if message["role"] == "tool" else "history"
             parts[key] += estimate_message_tokens(message)
-        return msgs + transcript, parts
+        if converted:
+            reference_tokens = sum(estimate_message_tokens(message) for message in converted)
+            parts["history"] -= reference_tokens
+            parts["tool_results"] += reference_tokens
+        return msgs + transcript, parts, len(converted)
 
     async def compact_event():
         yield await compact(chat_id, api_model=api_model)
@@ -842,7 +955,7 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
     draft_steps: list[str] = []
     for _round in range(max_rounds):
         chat = db.row("SELECT * FROM chats WHERE id=?", (chat_id,)) or chat
-        msgs, parts = prompt_messages(chat)
+        msgs, parts, converted_tools = prompt_messages(chat)
         est = sum(parts.values())
         if not compact_unavailable and n_ctx and est > n_ctx * threshold:
             yield {"type": "status", "text": "Compattazione del contesto…"}
@@ -856,7 +969,7 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
                 if summary:
                     compacted = db.rows("SELECT id FROM messages WHERE chat_id=? AND active=1 AND compacted=1", (chat_id,))
                     yield {"type": "compaction", "summary": summary, "ids": [m["id"] for m in compacted]}
-                    msgs, parts = prompt_messages({**chat, "summary": summary})
+                    msgs, parts, converted_tools = prompt_messages({**chat, "summary": summary})
                     est = sum(parts.values())
                     if latest:
                         hits = await attachment_hits(chat_id, latest, run)
@@ -884,6 +997,10 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
 
         context = {"model": identity["model"] or model, "selection": identity["selection"],
                    "limit": context_limit or None, "round": _round + 1, "parts": parts, "estimated_input": sum(parts.values())}
+        if handoff:
+            context["previous_model"] = handoff["model"]
+        if converted_tools:
+            context["history_tool_references"] = converted_tools
         yield {"type": "context_usage", "context": context}
 
         text, reasoning, calls, stats = "", "", {}, {}
@@ -907,15 +1024,7 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
                         first = first or time.time()
                         text += delta_text
                         yield {"type": "token", "text": delta_text}
-                    for tc in d.get("tool_calls") or []:
-                        slot = calls.setdefault(tc.get("index", 0), {"id": "", "name": "", "arguments": ""})
-                        if tc.get("id"):
-                            slot["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            slot["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            slot["arguments"] += fn["arguments"]
+                    accumulate_tool_calls(calls, d.get("tool_calls") or [])
         tool_calls = [c for c in calls.values() if c["name"]] if model_tools else []
         if run.cancel.is_set() and not (text or reasoning):
             return
@@ -966,6 +1075,27 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
                         deletion = tools.plan_delete(ctx, args.get("path", ""))
                 except (OSError, ValueError, RuntimeError) as e:
                     dec, denied_reason = "deny", str(e)
+            browser_reason = ""
+            browser_policy_ask = False
+            browser_target = None
+            if dec != "deny" and tc["name"].startswith("browser_"):
+                # Il bersaglio si fissa adesso, alla richiesta: approvazione ed esecuzione valgono solo per questo
+                # elemento, in questa pagina e in questa scheda (vedi native_engine / browser.Browser.bind_target).
+                try:
+                    browser_target = await browser_engine.bind_target(tc["name"], args)
+                except browser_policy.TargetGone as e:
+                    dec, denied_reason = "deny", str(e)
+                except Exception as e:  # noqa: BLE001
+                    dec, denied_reason = "deny", f"Browser non raggiungibile: {e}"
+            if dec != "deny" and tc["name"].startswith("browser_"):
+                verdict, browser_reason = browser_policy.evaluate(
+                    tc["name"], args, (browser_target or {}).get("element") or browser_engine.element(args.get("ref")),
+                    mode or load_settings()["permissions"].get("mode"))
+                combined = browser_policy.combine(dec, verdict)
+                browser_policy_ask = verdict == "ask"
+                if combined == "deny":
+                    denied_reason = browser_reason
+                dec = combined
             private_web = tc["name"] == "fetch_url" and web_tools.private_target(str(args.get("url", "")))
             if private_web and dec in ("allow", "smart"):
                 perms = load_settings()["permissions"]
@@ -974,7 +1104,7 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
                     dec = "ask"
             yield {"type": "tool_start", "id": tc["id"], "name": tc["name"], "label": label, "args": args}
             gres = None
-            single_approval = tools.single_approval(tc["name"])
+            single_approval = tools.single_approval(tc["name"]) or browser_policy_ask
             shadow = dec == "ask" and not single_approval and guard.settings().get("shadow")
             if dec == "smart" or shadow:
                 yield {"type": "status", "text": "Controllo dei permessi…"}
@@ -993,15 +1123,45 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
                 run.approvals[aid] = fut
                 if single_approval:
                     run.single_approvals.add(aid)
+                is_browser = tc["name"].startswith("browser_")
+                timed_out = False
+                decayed = ""
                 try:
-                    yield {"type": "approval", "id": aid, "name": tc["name"], "label": label,
-                           "args": {"path": str(deletion.path)} if deletion else args,
-                           "guard": _guard_view(gres), "single_use": single_approval}
-                    answer = await fut
+                    event = {"type": "approval", "id": aid, "name": tc["name"], "label": label,
+                             "args": {"path": str(deletion.path)} if deletion else args,
+                             "guard": _guard_view(gres), "single_use": single_approval}
+                    if is_browser:
+                        event.update(surface="browser", reason=browser_reason,
+                                     expires=time.time() + BROWSER_APPROVAL_TIMEOUT)
+                    yield event
+                    if is_browser:
+                        # Mentre la richiesta aspetta, il bersaglio è sorvegliato: cambio di scheda o di pagina,
+                        # elemento cambiato, input dell'utente o Stop la fanno decadere (nessun input inviato).
+                        watcher = (asyncio.ensure_future(_target_engine(browser_target).watch(browser_target))
+                                   if browser_target else None)
+                        try:
+                            waiting = {fut} | ({watcher} if watcher else set())
+                            done, _ = await asyncio.wait(waiting, timeout=BROWSER_APPROVAL_TIMEOUT,
+                                                         return_when=asyncio.FIRST_COMPLETED)
+                        finally:
+                            if watcher and not watcher.done():
+                                watcher.cancel()
+                        if fut in done:
+                            answer = fut.result()
+                        elif watcher in done and not watcher.cancelled() and watcher.exception() is None:
+                            answer, decayed = "deny", watcher.result()
+                            denied_reason = (f"Azione decaduta prima dell'approvazione: {decayed}. Nessun input è stato "
+                                             "inviato. Rileggi la pagina (browser_snapshot) prima di riprovare.")
+                        else:
+                            answer, timed_out = "deny", True
+                            denied_reason = "Richiesta scaduta senza risposta: chiedi all'utente se riprovare."
+                    else:
+                        answer = await fut
                 finally:
                     run.approvals.pop(aid, None)
                     run.single_approvals.discard(aid)
-                yield {"type": "approval_closed", "id": aid}
+                yield {"type": "approval_closed", "id": aid, **({"reason": "timeout"} if timed_out else {}),
+                       **({"reason": "decaduta", "detail": decayed} if decayed else {})}
                 if run.cancel.is_set() and single_approval:
                     return
                 if gres:
@@ -1012,8 +1172,10 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
                     save_settings({"permissions": perms})
                 dec = "deny" if answer == "deny" else "allow"
             started = time.time()
+            images = []
             sources = []
             artifacts = []
+            source_context = {}
             if tc["name"] == "ask_user" and dec == "allow":
                 try:
                     form = clarifications.Questions.model_validate(args)
@@ -1045,30 +1207,47 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
             else:
                 try:
                     ctx.allow_private_web = private_web and dec == "allow"
+                    ctx.browser_target = browser_target
                     execution = (tools.execute(tc["name"], args, ctx, approved_delete=deletion) if deletion
                                  else tools.execute(tc["name"], args, ctx))
                     timeout = image_generation.TIMEOUT + 60 if tc["name"] == "generate_image" else 240
                     result = await execution if deletion else await asyncio.wait_for(execution, timeout=timeout)
                     if run.cancel.is_set() and tc["name"] == "read_file":
                         return
+                    if isinstance(result, tools.ToolImage):
+                        images = [result.image]
+                        result = result.text
                     if isinstance(result, Evidence):
                         sources = result.sources
                         artifacts = result.artifacts
+                        source_context = result.source_context
                         result = result.text
                     status = "ok"
+                except browser_policy.TargetGone as e:
+                    result, status = str(e), "denied"
                 except PermissionError as e:
                     result, status = str(e), "denied"
+                except asyncio.TimeoutError:
+                    if not tc["name"].startswith("browser_"):
+                        result, status = "Errore: tempo scaduto.", "error"
+                    else:
+                        result, status = ("Esito incerto: l'azione nel browser non ha risposto in tempo. Non ripeterla: "
+                                          "guarda la pagina (browser_snapshot) per capire cosa è successo."), "error"
                 except InterruptedError as e:
                     if run.cancel.is_set():
                         return
                     result, status = f"Errore: {e}", "error"
                 except Exception as e:  # noqa: BLE001
                     result, status = f"Errore: {e}", "error"
+                finally:
+                    ctx.browser_target = None
             tm = save_message(chat_id, "tool", result, tool_call_id=tc["id"], name=tc["name"],
                               meta={"args": args, "status": status, "label": label,
                                     "duration": round(time.time() - started, 2),
                                     **({"sources": sources} if sources else {}),
                                     **({"artifacts": artifacts} if artifacts else {}),
+                                    **({"source_context": source_context} if source_context else {}),
+                                    **({"images": images} if images else {}),
                                     **({"guard": _guard_view(gres)} if gres else {})})
             yield {"type": "tool_result", "message": message_out(tm)}
             if tc["name"] == "update_plan" and status == "ok":
@@ -1123,6 +1302,8 @@ async def _turn_cli(chat: dict, project: dict | None, model: str, opts: dict,
     if run.cancel.is_set():
         return
     sent_sources: list[dict] = []
+    prior_messages = [message for message in msgs[:-1] if message["id"] != current["meta"].get("plan_message_id")]
+    previous_tools = sum(message["role"] == "tool" for message in prior_messages)
 
     def with_attachments(prompt: str, *, fresh: bool = False) -> str:
         nonlocal sent_sources
@@ -1137,9 +1318,10 @@ async def _turn_cli(chat: dict, project: dict | None, model: str, opts: dict,
 
     def full_prompt() -> str:
         context = f"<contesto>\n{sys}\n</contesto>\n\n"
-        previous = list(transcript(m for m in msgs[:-1] if m["id"] != current["meta"].get("plan_message_id")))
+        previous = list(transcript(prior_messages))
         if previous or chat.get("summary"):
-            context += (SUMMARY_HISTORY_RULE + "\nCronologia precedente (riferimento):\n"
+            context += (SUMMARY_HISTORY_RULE + ("\n" + TOOL_HISTORY_RULE if previous_tools else "")
+                        + "\nCronologia precedente (riferimento):\n"
                         + json.dumps({"riassunto": chat.get("summary") or "", "messaggi": previous}, ensure_ascii=False)
                         + "\n\nNuova richiesta:\n")
         prompt = context + current_prompt
@@ -1151,10 +1333,16 @@ async def _turn_cli(chat: dict, project: dict | None, model: str, opts: dict,
     model_label = (sub_model or cli_providers.PROVIDERS[pid]["name"]) + (f" · {effort}" if effort else "")
     context = {"model": model_label, "selection": model, "cli": True,
                "handoff_chars": len(prompt), "session_reused": bool(session)}
+    if handoff := previous_model(chat["id"], model):
+        context["previous_model"] = handoff["model"]
+    if not session and previous_tools:
+        context["history_tool_references"] = previous_tools
 
     def fallback_prompt() -> str:
         text = full_prompt()
         context.update(handoff_chars=len(text), session_reused=False)
+        if previous_tools:
+            context["history_tool_references"] = previous_tools
         return text
 
     published_context = context.copy()

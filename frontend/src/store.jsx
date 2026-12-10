@@ -1,6 +1,10 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api'
 import { activityChanges, notifyActivity } from './notifications'
+import { localValue } from './localModels'
+
+// Dopo una scelta dal selettore il modello si carica da solo, se nel frattempo non parte nessuna richiesta.
+export const AUTO_LOAD_MS = 15000
 
 const Ctx = createContext(null)
 export const useApp = () => useContext(Ctx)
@@ -45,6 +49,8 @@ export function AppProvider({ children }) {
   const [strataModels, setStrataModels] = useState([])
   const [strataModelsError, setStrataModelsError] = useState('')
   const strataRequest = useRef(null)
+  const [extensaModels, setExtensaModels] = useState([])
+  const [autoLoad, setAutoLoad] = useState(null)
   const [palette, setPalette] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(() => window.innerWidth > 900)
   const toastId = useRef(0)
@@ -121,15 +127,18 @@ export function AppProvider({ children }) {
       .finally(() => { strataRequest.current = null })
     return strataRequest.current
   }, [mark])
+  const refreshExtensaModels = useCallback(async () => {
+    try { setExtensaModels(await api.get('/api/models/extensa')) } catch { /* empty */ } finally { mark('extensaModels') }
+  }, [mark])
   const refreshChats = useCallback(async () => { try { setChats(await api.get('/api/chats')); mark('chats') } catch { /* empty */ } }, [mark])
   const refreshProjects = useCallback(async () => { try { setProjects(await api.get('/api/projects')); mark('projects') } catch { /* empty */ } }, [mark])
   const refreshEngine = useCallback(async () => { try { setEngine(await api.get('/api/engine/status')) } catch { /* empty */ } }, [])
 
   useEffect(() => {
-    refreshModels(); refreshChats(); refreshProjects()
+    refreshModels(); refreshExtensaModels(); refreshChats(); refreshProjects()
     api.get('/api/providers').then((p) => { setProviders(p); mark('providers') }).catch(() => {})
     api.get('/api/endpoints').then((items) => { if (Array.isArray(items)) setEndpoints(items) }).catch(() => {})
-  }, [refreshModels, refreshChats, refreshProjects, mark])
+  }, [refreshModels, refreshExtensaModels, refreshChats, refreshProjects, mark])
 
   const strataSelected = options.model?.startsWith('local:strata:')
   const readyStrataId = engine.engine === 'strata' && engine.status === 'ready' ? engine.model_id : null
@@ -199,6 +208,29 @@ export function AppProvider({ children }) {
     return () => clearInterval(iv)
   }, [starting])
 
+  // Caricamento automatico dopo la scelta: annullato se la scelta cambia o se un messaggio carica già il modello.
+  const scheduleAutoLoad = useCallback((engineId, model) => setAutoLoad({
+    value: localValue(engineId, model.id), engine: engineId, modelId: model.id, name: model.name, deadline: Date.now() + AUTO_LOAD_MS,
+  }), [])
+  const cancelAutoLoad = useCallback(() => setAutoLoad(null), [])
+  const engineValue = localValue(engine.engine, engine.model_id)
+  const engineActive = engine.status === 'starting' || engine.status === 'ready'
+  useEffect(() => {
+    if (!autoLoad) return
+    if (options.model !== autoLoad.value || (engineActive && engineValue === autoLoad.value)) { setAutoLoad(null); return }
+    const t = setTimeout(async () => {
+      setAutoLoad(null)
+      try {
+        setEngine(await api.post('/api/engine/load', { engine: autoLoad.engine, model_id: autoLoad.modelId }))
+      } catch (e) {
+        // 409: l'engine sta servendo una richiesta, il modello verrà caricato al prossimo messaggio
+        if (e.status !== 409) toast(e.message, 'error')
+        refreshEngine()
+      }
+    }, Math.max(0, autoLoad.deadline - Date.now()))
+    return () => clearTimeout(t)
+  }, [autoLoad, options.model, engineActive, engineValue, refreshEngine, toast])
+
   // Parametri consigliati: quando si carica un modello diverso, il campionamento prende i suoi valori.
   const applied = useRef(null)
   useEffect(() => {
@@ -217,11 +249,11 @@ export function AppProvider({ children }) {
 
   const value = useMemo(() => ({
     route, nav, engine, setEngine, refreshEngine, system, models, refreshModels, strataModels, strataModelsError,
-    refreshStrataModels, chats, refreshChats, projects,
+    refreshStrataModels, extensaModels, refreshExtensaModels, autoLoad, scheduleAutoLoad, cancelAutoLoad, chats, refreshChats, projects,
     refreshProjects, providers, setProviders, endpoints, setEndpoints, toast, theme, setTheme, options, setOptions, setChatMemory, chatActivity, setRunning,
     sidebarOpen, setSidebarOpen, loaded, palette, setPalette,
   }), [loaded, palette, route, nav, engine, refreshEngine, system, models, refreshModels, strataModels, strataModelsError,
-    refreshStrataModels, chats, refreshChats, projects, refreshProjects,
+    refreshStrataModels, extensaModels, refreshExtensaModels, autoLoad, scheduleAutoLoad, cancelAutoLoad, chats, refreshChats, projects, refreshProjects,
     providers, endpoints, toast, theme, setTheme, options, setOptions, setChatMemory, chatActivity, sidebarOpen])
 
   return (

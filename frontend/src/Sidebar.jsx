@@ -1,27 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import {
-  Activity, BookOpen, Boxes, Brain, CalendarClock, Puzzle, Dumbbell, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Folder, FolderInput, FolderOpen, GitBranch, LoaderCircle, Moon,
-  MoreHorizontal, PanelLeft, Pencil, Pin, PinOff, Plug, Plus, Search, Settings, SlidersHorizontal, Sparkles, SquarePen, Sun,
-  Download, ShieldAlert, Trash2, Upload, X,
+  Activity, Boxes, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Folder, FolderInput, FolderOpen, GitBranch, LoaderCircle, Moon, MoreHorizontal, PanelLeft, Pencil, Pin, PinOff, Plus, Search, Settings, SquarePen, Sun, Download, ShieldAlert, Trash2, Upload, X,
 } from 'lucide-react'
 import { useApp } from './store'
 import { api, fmtBytes } from './api'
-import { LogoMark, Meter, Modal, Field, Popover } from './ui'
+import { LogoMark, Meter, Modal, Field, Popover, ProviderIcon } from './ui'
 import BranchDialog from './BranchDialog'
 import { ChatExportDialog, ChatImportDialog } from './ChatArchiveDialogs'
 import FolderPermissions from './FolderPermissions'
+import { forgetComposerDraft } from './composerDrafts'
+import { AREAS, areaOf, lastPageOf } from './areas'
+import { engineLabel } from './localModels'
 
-export const NAV = [
-  { page: 'models', label: 'Modelli', icon: Boxes },
-  { page: 'engine', label: 'Engine e tuning', icon: SlidersHorizontal },
-  { page: 'finetune', label: 'Fine-tuning', icon: Dumbbell },
-  { page: 'knowledge', label: 'Conoscenza', icon: BookOpen },
-  { page: 'memory', label: 'Memoria', icon: Brain },
-  { page: 'skills', label: 'Skill', icon: Sparkles },
-  { page: 'plugins', label: 'Plugin', icon: Puzzle },
-  { page: 'tools', label: 'Tool e MCP', icon: Plug },
-  { page: 'schedules', label: 'Attività pianificate', icon: CalendarClock },
-]
+export const NAV = AREAS.flatMap((area) => area.pages)
 
 const TURN_STATUS = {
   running: { label: 'Turno in corso', icon: LoaderCircle },
@@ -166,11 +157,12 @@ function ChatMenu({ chat, pos, onClose, onRename, onBranch, onArchive, busy }) {
   }
   const del = async () => {
     onClose()
-    if (!confirm(`Eliminare "${chat.title || 'Nuova chat'}"? I messaggi non si possono recuperare.`)) return
+    if (!confirm(`Eliminare "${chat.title || 'Nuova chat'}"? Verranno rimossi i messaggi e la bozza di questa chat.`)) return
     try { await api.del(`/api/chats/${chat.id}`) }
     catch (e) { toast(e.message, 'error'); return }
     refreshChats(); refreshProjects()
     if (route.id === chat.id) nav('/')
+    forgetComposerDraft(chat.id).catch(() => toast('Rimozione della bozza dal browser non riuscita.', 'error'))
     toast('Chat eliminata')
   }
   return (
@@ -313,11 +305,47 @@ function ChatActivityButton({ collapsed }) {
   </>
 }
 
+const STATUS = {
+  ready: { label: 'Pronto', cls: 'green' },
+  starting: { label: 'Avvio…', cls: 'yellow' },
+  error: { label: 'Errore', cls: 'red' },
+}
+
+function EngineCard({ collapsed, gpu }) {
+  const { engine, system, nav } = useApp()
+  const active = engine.status && engine.status !== 'idle'
+  const st = STATUS[engine.status] || { label: 'Nessun modello', cls: 'gray' }
+  const open = () => nav(active && engine.model_id ? `/engine/${engine.model_id}` : '/engine')
+  if (collapsed) {
+    return <button className="nav-item sb-engine-mini" title={active ? `${engine.model_name} · ${st.label}` : 'Nessun modello caricato'} onClick={open}>
+      <span className={`dot ${st.cls}`} />
+    </button>
+  }
+  return (
+    <button className="sb-engine" onClick={open} title="Apri Engine e tuning">
+      <div className="row" style={{ gap: 9 }}>
+        {active ? <ProviderIcon id={engine.engine} size={24} /> : <span className="sb-engine-empty"><Boxes size={14} /></span>}
+        <div className="grow" style={{ minWidth: 0, textAlign: 'left' }}>
+          <div className="ellipsis sb-engine-name">{active ? engine.model_name : 'Nessun modello caricato'}</div>
+          <div className="tiny muted ellipsis">{active ? [engineLabel(engine.engine), engine.n_ctx && `ctx ${Math.round(engine.n_ctx / 1024)}k`].filter(Boolean).join(' · ') : 'Scegline uno dalla chat'}</div>
+        </div>
+        {active && <span className={`sb-engine-status ${st.cls}`}><span className={`dot ${st.cls}`} />{st.label}</span>}
+      </div>
+      {gpu && <>
+        <Meter value={gpu.vram_used} max={gpu.vram_total} />
+        <div className="hw-row"><span>VRAM {fmtBytes(gpu.vram_used)} / {fmtBytes(gpu.vram_total)}</span>
+          {system?.ram_total ? <span>RAM {fmtBytes(system.ram_used)} / {fmtBytes(system.ram_total)}</span> : null}</div>
+      </>}
+    </button>
+  )
+}
+
 export default function Sidebar() {
   const { route, nav, chats, projects, system, engine, theme, setTheme, sidebarOpen, setSidebarOpen, loaded, setPalette } = useApp()
   const [projModal, setProjModal] = useState(null)
   const [importing, setImporting] = useState(false)
   const collapsed = !sidebarOpen
+  const currentArea = areaOf(route.page)
   const gpu = system?.gpus?.[0]
   const pinned = chats.filter((c) => c.pinned)
   const loose = chats.filter((c) => !c.project_id && !c.pinned)
@@ -355,13 +383,8 @@ export default function Sidebar() {
           </>}
       </div>
 
-      <div className="sb-section" style={{ paddingTop: 6 }}>
+      <div className="sb-section" style={{ paddingTop: 2 }}>
         <ChatActivityButton collapsed={collapsed} />
-        {NAV.map(({ page, label, icon: Icon }) => (
-          <button key={page} title={label} className={`nav-item ${route.page === page ? 'active' : ''}`} onClick={() => nav(`/${page}`)}>
-            <Icon size={17} /><span className="grow hide-collapsed">{label}</span>
-          </button>
-        ))}
       </div>
 
       <div className="sb-scroll hide-collapsed">
@@ -390,27 +413,26 @@ export default function Sidebar() {
       </div>
       {collapsed && <div style={{ flex: 1 }} />}
 
-      <div className="sb-foot">
-        {!collapsed && gpu && (
-          <div className="sb-hw">
-            <div className="hw-row"><span className="ellipsis">{gpu.name.replace('NVIDIA GeForce ', '')}</span>
-              <span>{fmtBytes(gpu.vram_used)} / {fmtBytes(gpu.vram_total)}</span></div>
-            <Meter value={gpu.vram_used} max={gpu.vram_total} />
-            <div className="hw-row"><span>RAM</span><span>{fmtBytes(system.ram_used)} / {fmtBytes(system.ram_total)}</span></div>
-            <Meter value={system.ram_used} max={system.ram_total} />
-          </div>
-        )}
-        <div className="row" style={{ marginTop: 6, justifyContent: collapsed ? 'center' : 'space-between', flexDirection: collapsed ? 'column' : 'row' }}>
-          <button className={`nav-item ${route.page === 'settings' ? 'active' : ''}`} style={{ width: collapsed ? 'auto' : undefined, flex: collapsed ? undefined : 1 }}
+      <nav className="sb-section sb-studio" aria-label="Studio">
+        {AREAS.map((area) => (
+          <button key={area.id} title={area.label} aria-current={currentArea?.id === area.id ? 'page' : undefined}
+            className={`nav-item ${currentArea?.id === area.id ? 'active' : ''}`} onClick={() => nav(`/${lastPageOf(area)}`)}>
+            <area.icon size={17} /><span className="grow hide-collapsed">{area.label}</span>
+          </button>
+        ))}
+        <div className={collapsed ? 'col' : 'row'} style={{ gap: 2 }}>
+          <button className={`nav-item ${route.page === 'settings' ? 'active' : ''}`} style={{ flex: collapsed ? undefined : 1 }}
             title="Impostazioni" onClick={() => nav('/settings')}>
             <Settings size={17} /><span className="grow hide-collapsed">Impostazioni</span>
-            {!collapsed && <span className={`dot ${engine.status === 'ready' ? 'green' : engine.status === 'starting' ? 'yellow' : 'gray'}`} />}
           </button>
-          <button className="icon-btn" title="Tema" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
+          <button className="icon-btn" title={theme === 'dark' ? 'Tema chiaro' : 'Tema scuro'} aria-label="Cambia tema"
+            onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')}>
             {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
           </button>
         </div>
-      </div>
+      </nav>
+
+      <EngineCard collapsed={collapsed} gpu={gpu} />
       {projModal && <ProjectModal project={projModal === 'new' ? null : projModal} onClose={() => setProjModal(null)} />}
       {importing && <ChatImportDialog onClose={() => setImporting(false)} />}
     </aside>

@@ -9,9 +9,11 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
 import wave
 from functools import lru_cache
 from pathlib import Path
+from typing import BinaryIO, Literal
 
 from .config import CREATE_NO_WINDOW, DATA_DIR, ROOT
 
@@ -22,6 +24,11 @@ MIME = {".wav": "audio/wav", ".mp3": "audio/mpeg", ".flac": "audio/flac", ".m4a"
 FORMAT = {".wav": "wav", ".mp3": "mp3", ".flac": "flac", ".m4a": "mov", ".ogg": "ogg", ".mp4": "mov",
           ".webm": "matroska"}
 VIDEO_FPS = "0.5"
+MAX_REFERENCE_BYTES = 64 * 1024 * 1024
+MAX_DURATION_MS = 6 * 3600 * 1000
+VIDEO_WINDOW_MS = 12_000
+AUDIO_WINDOW_MS = 20_000
+ReferenceTrack = Literal["visual", "soundtrack"]
 
 
 def binaries() -> tuple[str, str] | None:
@@ -39,7 +46,7 @@ def binaries() -> tuple[str, str] | None:
 def _binaries() -> tuple[str, str]:
     result = binaries()
     if result is None:
-        raise ValueError("Per indicizzare audio e video servono ffmpeg e ffprobe.")
+        raise ValueError("Per elaborare audio e video servono ffmpeg e ffprobe.")
     return result
 
 
@@ -59,23 +66,31 @@ def _run(args: list[str], *, timeout: float = 30) -> bytes:
     return result.stdout
 
 
-def segments(path: Path) -> tuple[str, list[tuple[int, int]]]:
+def _duration_ms(path: Path, *, soundtrack: bool = False) -> int:
     _, probe = _binaries()
     suffix = path.suffix.lower()
-    mime = MIME[suffix]
-    streams = _run([probe, "-v", "error", "-select_streams", "V:0" if suffix in VIDEO_EXT else "a:0",
+    use_audio = soundtrack or suffix in AUDIO_EXT
+    streams = _run([probe, "-v", "error", "-select_streams", "a:0" if use_audio else "V:0",
                     "-show_entries", "format=duration:stream=codec_type", "-of", "json", *_input(path)])
     result = json.loads(streams)
+    if not result.get("streams"):
+        raise ValueError("Il file non contiene una traccia audio leggibile." if use_audio else
+                         "Il file non contiene una traccia video leggibile.")
     try:
         duration = float(result["format"]["duration"])
     except (ValueError, KeyError, TypeError) as exc:
         raise ValueError("Durata multimediale non disponibile.") from exc
-    if not result.get("streams") or not math.isfinite(duration) or not 0 < duration <= 6 * 3600:
-        raise ValueError("I file multimediali devono contenere una traccia leggibile e durare fino a sei ore.")
-    length = max(1, round(duration * 1000))
-    window, stride = (12_000, 10_000) if suffix in VIDEO_EXT else (20_000, 17_000)
+    if not math.isfinite(duration) or not 0 < duration <= MAX_DURATION_MS / 1000:
+        raise ValueError("I file multimediali devono durare fino a sei ore.")
+    return max(1, round(duration * 1000))
+
+
+def segments(path: Path) -> tuple[str, list[tuple[int, int]]]:
+    suffix = path.suffix.lower()
+    length = _duration_ms(path)
+    window, stride = (VIDEO_WINDOW_MS, 10_000) if suffix in VIDEO_EXT else (AUDIO_WINDOW_MS, 17_000)
     offsets = range(0, max(1, length - window + stride), stride)
-    return mime, [(start, min(start + window, length)) for start in offsets]
+    return MIME[suffix], [(start, min(start + window, length)) for start in offsets]
 
 
 def stamp(path: Path) -> tuple[int, int, int, int, int]:
@@ -131,6 +146,38 @@ def input_part(path: Path, start_ms: int, end_ms: int, mime: str, expected_hash:
     if not payload or stamp(path) != version:
         raise ValueError("Clip multimediale vuota o modificata durante la lettura.")
     return {"content": [part]}
+
+
+def reference_part(source: BinaryIO, filename: str, start_ms: int, duration_ms: int,
+                   track: ReferenceTrack) -> tuple[dict, dict]:
+    suffix = Path(filename).suffix.lower()
+    if suffix not in MIME:
+        raise ValueError("Formato non supportato. Usa WAV, MP3, FLAC, M4A, OGG, MP4 o WebM.")
+    video = suffix in VIDEO_EXT
+    if track == "soundtrack" and not video:
+        raise ValueError("La selezione della traccia è disponibile per i file video.")
+    soundtrack = track == "soundtrack"
+    window = VIDEO_WINDOW_MS if video and not soundtrack else AUDIO_WINDOW_MS
+    if not 0 <= start_ms < MAX_DURATION_MS or not 1000 <= duration_ms <= window:
+        raise ValueError(f"Scegli un inizio valido e una durata tra 1 e {window // 1000} secondi.")
+    with tempfile.TemporaryDirectory(prefix="lumen-reference-") as directory:
+        path = Path(directory) / f"reference{suffix}"
+        remaining = MAX_REFERENCE_BYTES
+        sha = hashlib.sha256()
+        with path.open("wb") as target:
+            while chunk := source.read(min(remaining + 1, 1024 * 1024)):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("Il file di riferimento supera 64 MiB.")
+                target.write(chunk)
+                sha.update(chunk)
+        length = _duration_ms(path, soundtrack=soundtrack)
+        if start_ms >= length:
+            raise ValueError("L’inizio della clip supera la durata del file.")
+        end_ms = min(start_ms + duration_ms, length)
+        item = input_part(path, start_ms, end_ms, MIME[suffix], sha.hexdigest(), soundtrack=soundtrack)
+    return item, {"start_ms": start_ms, "end_ms": end_ms,
+                  "track": track if video else "audio"}
 
 
 def clock(ms: int) -> str:

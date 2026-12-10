@@ -9,6 +9,7 @@ class Evidence:
     text: str
     sources: list[dict]
     artifacts: list[dict] = field(default_factory=list)
+    source_context: dict = field(default_factory=dict)
 
 
 def file_source(path: str, text: str, ordinal: int, *, page: int | None = None,

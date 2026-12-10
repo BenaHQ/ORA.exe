@@ -6,7 +6,9 @@ import json
 import logging
 import sqlite3
 import threading
+import time
 from contextlib import closing
+from typing import Literal
 
 from . import db, embeddings, media_clips
 from .config import find_llama_server
@@ -21,6 +23,20 @@ CURRENT_REVISION = ("v.revision=CASE WHEN d.media_type IS NULL THEN ? "
                     "WHEN d.media_type LIKE 'image/%' THEN ? ELSE ? END")
 MODALITY = {"text": "d.media_type IS NULL", "image": "d.media_type LIKE 'image/%'",
             "clip": "m.doc_id IS NOT NULL", "soundtrack": "m.doc_id IS NOT NULL AND d.media_soundtrack=1"}
+MediaFilter = Literal["all", "text", "image", "audio", "video"]
+FILTERS = {"text": "d.media_type IS NULL", "image": "d.media_type LIKE 'image/%'",
+           "audio": "d.media_type LIKE 'audio/%'", "video": "d.media_type LIKE 'video/%'"}
+
+
+def reference_modality(query: dict) -> str:
+    return {"image_url": "image", "input_audio": "audio", "input_video": "video"}[query["content"][0]["type"]]
+
+
+def search_scope(project_id: str | None, all_projects: bool, media: MediaFilter) -> tuple[str, tuple]:
+    clauses = [] if all_projects else [PROJECT_SCOPE]
+    if media != "all":
+        clauses.append(FILTERS[media])
+    return "".join(f" AND {clause}" for clause in clauses), () if all_projects else (project_id or "",)
 
 
 def _revisions(model: embeddings.Model) -> tuple[str, str, str]:
@@ -90,8 +106,8 @@ def _update_batch(model: embeddings.Model, *, modality: str = "text") -> bool:
                                               soundtrack=soundtrack)
             else:
                 with path.open("rb") as file:
-                    data = file.read(32 * 1024 * 1024 + 1)
-                if len(data) > 32 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != row["sha256"]:
+                    data = file.read(embeddings.MAX_IMAGE_BYTES + 1)
+                if len(data) > embeddings.MAX_IMAGE_BYTES or hashlib.sha256(data).hexdigest() != row["sha256"]:
                     raise ValueError("L’immagine è cambiata.")
                 item = embeddings.image_input(data)
         except (OSError, ValueError, RuntimeError):
@@ -144,8 +160,10 @@ def run(stopped: threading.Event) -> None:
 
 def status() -> dict:
     model = embeddings.installed()
-    if not model or not find_llama_server():
-        return {"available": False, "images": False, "clips": False}
+    if not model:
+        return {"available": False, "images": False, "clips": False, "reason": "missing_model"}
+    if not find_llama_server():
+        return {"available": False, "images": False, "clips": False, "reason": "missing_engine"}
     revisions = _revisions(model)
     images = bool(revisions[1])
     clips = images and bool(media_clips.binaries())
@@ -176,16 +194,20 @@ def status() -> dict:
     return {"available": True, "images": images, "clips": clips, "indexed": counts["indexed"] + sound["indexed"],
             "skipped": counts["skipped"] + sound["skipped"] + (counts["failed_probe"] if clips else 0),
             "probing": counts["pending_probe"] if clips else 0, "total": total,
-            "retrying": embeddings.encoder.failed_model == model}
+            "model_file": model.path.name, "projector_file": model.projector.name if model.projector else None,
+            "dimensions": embeddings.VECTOR.size // 4,
+            "retrying": embeddings.encoder.failed_model == model and time.monotonic() < embeddings.encoder.retry_after}
 
 
-def search(query: str, project_id: str | None, limit: int, *, all_projects: bool) -> list[dict]:
+def search(query: str | dict, project_id: str | None, limit: int, *, all_projects: bool,
+           media: MediaFilter = "all") -> tuple[list[dict], str]:
     model = embeddings.installed()
     if model is None:
-        return []
-    scope = "" if all_projects else f" AND {PROJECT_SCOPE}"
-    scope_args = () if all_projects else (project_id or "",)
+        return [], "missing_model"
     revisions = _revisions(model)
+    if isinstance(query, dict) and not revisions[1]:
+        return [], "missing_projector"
+    scope, scope_args = search_scope(project_id, all_projects, media)
     sql = (
         "SELECT v.chunk_id, v.vector, CASE WHEN d.media_type LIKE 'video/%' THEN 'visual' END AS matched_track "
         "FROM document_vectors v JOIN documents d ON d.id=v.doc_id "
@@ -196,11 +218,16 @@ def search(query: str, project_id: str | None, limit: int, *, all_projects: bool
     args = (*revisions, *scope_args, _soundtrack_revision(revisions[1]), *scope_args)
     with closing(db.connect()) as c:
         if not c.execute(sql + " LIMIT 1", args).fetchone():
-            return []
+            return [], "empty_index"
         try:
-            [encoded] = embeddings.encoder.encode(model, [embeddings.text_input(query, query=True)])
+            item = embeddings.text_input(query, query=True) if isinstance(query, str) else query
+            [encoded] = embeddings.encoder.encode(model, [item])
         except embeddings.Unavailable:
-            return []
+            return [], "encoder_unavailable"
+        except embeddings.RejectedMedia:
+            if isinstance(query, dict) and reference_modality(query) != "image":
+                return [], "unsupported_clip"
+            return [], "unsupported_image"
         c.execute("BEGIN")
         ranked = embeddings.rank(encoded, (((r["chunk_id"], r["matched_track"]), r["vector"])
                                            for r in c.execute(sql, args)), limit * 2)
@@ -210,7 +237,7 @@ def search(query: str, project_id: str | None, limit: int, *, all_projects: bool
             if len(scores) >= limit:
                 break
         if not scores:
-            return []
+            return [], "ready"
         hits = {row["chunk_id"]: dict(row) for row in c.execute(
             f"SELECT c.rowid AS chunk_id, {RESULT_FIELDS} FROM chunks c JOIN documents d ON d.id=c.doc_id "
             "LEFT JOIN document_pages p ON p.doc_id=d.id AND p.ord=c.ord "
@@ -218,5 +245,5 @@ def search(query: str, project_id: str | None, limit: int, *, all_projects: bool
             "WHERE c.rowid IN (SELECT value FROM json_each(?))" + scope,
             (json.dumps(list(scores)), *scope_args),
         )}
-    return [{**hits[chunk_id], "similarity": score, "matched_track": track}
-            for chunk_id, (score, track) in scores.items() if chunk_id in hits]
+    return ([{**hits[chunk_id], "similarity": score, "matched_track": track}
+             for chunk_id, (score, track) in scores.items() if chunk_id in hits], "ready")

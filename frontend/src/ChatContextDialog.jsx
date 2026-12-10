@@ -28,6 +28,11 @@ function ContextUsage({ context, selectedModel }) {
       {context?.round > 1 && <span className="tiny muted">Passaggio {context.round}</span>}
     </div>
     {context?.model && <div className="small muted">{context.model}</div>}
+    {context?.previous_model && <div className="small">Contesto ripreso da <strong>{context.previous_model}</strong></div>}
+    {context?.history_tool_references > 0 && <div className="tiny muted">
+      {context.history_tool_references === 1 ? '1 risultato precedente incluso come riferimento'
+        : `${formatContextNumber(context.history_tool_references)} risultati precedenti inclusi come riferimenti`}
+    </div>}
     {context?.cli ? <>
       {context.handoff_chars != null && <div className="small">{formatContextNumber(context.handoff_chars)} caratteri preparati da Lumen
         {' · '}{context.session_reused ? 'Sessione ripresa' : 'Nuova sessione'}</div>}
@@ -57,7 +62,7 @@ function ContextUsage({ context, selectedModel }) {
 }
 
 export default function ChatContextDialog({ chat, messages, context, running, onClose, onChanged }) {
-  const { engine, endpoints, models, strataModels, options, toast } = useApp()
+  const { engine, endpoints, models, strataModels, extensaModels, options, toast } = useApp()
   const current = options.model || 'local'
   const active = ['ready', 'starting'].includes(engine.status)
     ? localValue(engine.engine, engine.model_id) : ''
@@ -70,6 +75,7 @@ export default function ChatContextDialog({ chat, messages, context, running, on
     if (isChatModel(model)) local.set(localValue('llamacpp', model.id), `${model.name} · llama.cpp`)
   }
   for (const model of strataModels) local.set(localValue('strata', model.id), `${model.name} · Strata`)
+  for (const model of extensaModels) local.set(localValue('extensa', model.id), `${model.name} · Extensa`)
   const pinned = localSelection(current)
   if (pinned && !local.has(current)) {
     const model = models.find((item) => item.id === pinned.modelId)

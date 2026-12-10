@@ -1,5 +1,6 @@
 # Avvia Lumen Studio: prepara l'ambiente (solo la prima volta), avvia il server e apre l'app.
-param([switch]$NoBrowser, [switch]$Rebuild)
+# -Desktop: shell nativa (Tauri + WebView2, browser integrato nativo), in prova; senza, l'avvio di sempre.
+param([switch]$NoBrowser, [switch]$Rebuild, [switch]$Desktop)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 # L'ambiente Python sta in un percorso corto: Windows non carica DLL da percorsi oltre 260 caratteri.
@@ -26,6 +27,28 @@ if ($Rebuild -or -not (Test-Path $dist)) {
   if (-not (Test-Path 'node_modules')) { npm.cmd install }
   npm.cmd run build
   Pop-Location
+}
+
+if ($Desktop) {
+  $exe = Join-Path $root 'desktop\src-tauri\target\release\lumen-desktop.exe'
+  if ($Rebuild -or -not (Test-Path $exe)) {
+    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+    if (-not $cargo -and (Test-Path "$env:USERPROFILE\.cargo\bin\cargo.exe")) { $cargo = Get-Item "$env:USERPROFILE\.cargo\bin\cargo.exe" }
+    if (-not $cargo) {
+      Write-Host 'Per la shell nativa serve Rust (rustup). Avvio come di consueto.' -ForegroundColor Yellow
+      $Desktop = $false
+    } else {
+      Write-Host 'Compilo la shell nativa…' -ForegroundColor Cyan
+      Push-Location (Join-Path $root 'desktop\src-tauri')
+      & $cargo.Source build --release
+      Pop-Location
+    }
+  }
+  if ($Desktop) {
+    # La shell riconosce un backend già attivo (e lo lascia attivo all'uscita) oppure ne avvia uno suo.
+    Start-Process -FilePath $exe -WorkingDirectory $root
+    exit 0
+  }
 }
 
 $busy = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue

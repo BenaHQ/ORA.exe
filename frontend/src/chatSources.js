@@ -24,6 +24,39 @@ function messageSources(message) {
   return []
 }
 
+function webSource(source, message) {
+  const url = safeUrl(source?.url)
+  if (!url || !['search', 'read'].includes(source.kind)) return null
+  const content = source.kind === 'read' && message.role === 'tool' && message.name === 'fetch_url'
+    ? message.content : ''
+  const excerpt = content?.replace(/^[^\r\n]*\r?\nFonte: [^\r\n]*\r?\n\r?\n/, '').trim()
+  return {
+    url: url.href,
+    host: url.hostname,
+    kind: source.kind,
+    title: typeof source.title === 'string' ? source.title : '',
+    snippet: typeof source.snippet === 'string' ? source.snippet : '',
+    excerpt,
+  }
+}
+
+function webOperation(message, results) {
+  const { args, source_context: context, status } = message.meta || {}
+  const operation = { id: message.id, status: status || 'ok', results }
+  if (status === 'error' || status === 'denied') operation.detail = message.content?.slice(0, 500)
+  if (message.name === 'fetch_url') {
+    const url = safeUrl(context?.requested_url || args?.url)
+    return { ...operation, kind: 'read', requestedUrl: url?.href }
+  }
+  return {
+    ...operation, kind: 'search',
+    query: typeof args?.query === 'string' ? args.query.trim().slice(0, 400) : '',
+    provider: context?.provider,
+    region: context?.region,
+    period: context?.period ?? args?.period,
+  }
+}
+
 const DOC_REF = /^#doc-([0-9a-f]{16})-([1-9][0-9]*)-[0-9a-f]{12}$/
 const FILE_REF = /^#file-[0-9a-f]{32}$/
 const MEMORY_REF = /^#memory-[0-9a-f]{32}$/
@@ -66,22 +99,31 @@ export function indexChatSources(messages) {
   const all = new Map()
   const byTurn = new Map()
   const byAnswer = new Map()
+  const research = []
+  const researchByTurn = new Map()
   const knownReferences = new Map()
   let turn = new Map()
+  let turnResearch
   let turnId = null
-  const addWeb = (map, url, src) => {
-    const earlier = map.get(url.href)
+  const addWeb = (map, src) => {
+    const earlier = map.get(src.url)
     if (earlier?.kind === 'read' && src.kind !== 'read') return
-    const title = src.title || earlier?.title || url.hostname
-    const snippet = src.snippet || earlier?.snippet
-    map.set(url.href, { url: url.href, host: url.hostname, title, snippet, kind: src.kind })
+    map.set(src.url, {
+      ...src,
+      title: src.title || earlier?.title || src.host,
+      snippet: src.snippet || earlier?.snippet,
+      excerpt: src.excerpt || earlier?.excerpt,
+    })
   }
   for (const m of messages) {
     if (m.role === 'user') {
       turn = new Map()
+      turnResearch = []
       turnId = m.id
       byTurn.set(turnId, turn)
+      researchByTurn.set(turnId, turnResearch)
     }
+    const results = []
     for (const src of messageSources(m)) {
       if (src?.kind === 'file') {
         if (!FILE_REF.test(src.ref) || typeof src.title !== 'string' || typeof src.snippet !== 'string' ||
@@ -115,10 +157,16 @@ export function indexChatSources(messages) {
         all.set(src.ref, src)
         continue
       }
-      const url = safeUrl(src?.url)
-      if (!url || !['search', 'read'].includes(src.kind)) continue
-      addWeb(turn, url, src)
-      addWeb(all, url, src)
+      const source = webSource(src, m)
+      if (!source) continue
+      addWeb(turn, source)
+      addWeb(all, source)
+      results.push(source)
+    }
+    if (m.role === 'tool' && ['web_search', 'fetch_url'].includes(m.name)) {
+      const operation = webOperation(m, results)
+      research.push(operation)
+      turnResearch?.push(operation)
     }
     if (m.role === 'assistant' && turnId) {
       for (const [, ref] of (m.content || '').matchAll(LOCAL_CITATION)) {
@@ -127,5 +175,5 @@ export function indexChatSources(messages) {
       byAnswer.set(m.id, turnId)
     }
   }
-  return { all: [...all.values()], byTurn, byAnswer }
+  return { all: [...all.values()], byTurn, byAnswer, research, researchByTurn }
 }
