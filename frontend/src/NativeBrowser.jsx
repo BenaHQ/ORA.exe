@@ -5,9 +5,8 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import {
-  ArrowLeft, ArrowRight, Check, Download, History, LoaderCircle, MoreHorizontal, Plus, RotateCw, ScanText, Settings, ShieldAlert, X,
+  ArrowLeft, ArrowRight, Check, Download, History, LoaderCircle, Plus, RotateCw, ScanText, Settings, ShieldAlert, X,
 } from 'lucide-react'
-import { Popover } from './ui'
 import { api } from './api'
 import CHALLENGE_SRC from '../../backend/lumen/challenge.js?raw'
 
@@ -38,7 +37,9 @@ const SELECTION = `(rect) => {
 let seq = 0
 // Le viste native sopravvivono alla chiusura del pannello (restano nascoste nella shell): l'elenco delle schede
 // vive qui, fuori dal componente, così riaprendo il pannello si ritrovano le stesse schede.
-const saved = { tabs: null, cur: null }
+const saved = { tabs: null, cur: null, touched: false }
+// Schede la cui vista ha già ricevuto un indirizzo: le altre (nuove, con la pagina iniziale) lo ricevono al primo posizionamento.
+const started = new Set()
 
 // Indirizzi che l'agente chiede di aprire quando nessuna scheda è visibile (la shell manda 'lumen-agent'):
 // si accodano qui e il pannello li apre appena montato.
@@ -47,6 +48,11 @@ const agentSubs = new Set()
 export function queueAgentOpen(url, newTab) {
   agentQueue.push({ url, newTab })
   agentSubs.forEach((f) => f())
+}
+// Pagina iniziale delle nuove schede (impostazioni del browser); DuckDuckGo finché non arrivano le impostazioni.
+export const home = { url: 'https://duckduckgo.com/' }
+export function refreshHome() {
+  return api.get('/api/browser/settings').then((cfg) => { home.url = cfg.home_page ?? home.url }).catch(() => {})
 }
 const newTab = (url = '') => ({ id: `t${Date.now().toString(36)}${(seq++).toString(36)}`, url, title: url ? '' : 'Nuova scheda', loading: !!url, back: false, fwd: false, challenge: null, next: null })
 
@@ -60,11 +66,20 @@ export function omniboxTarget(value) {
 }
 
 export default function NativeBrowser({ active, onOpenHistory, onOpenSettings, onAsk }) {
-  const [tabs, setTabs] = useState(() => saved.tabs || [newTab()])
+  const [tabs, setTabs] = useState(() => saved.tabs || [newTab(home.url)])
   const [cur, setCur] = useState(() => (saved.tabs && saved.cur) || tabs[0].id)
   const [address, setAddress] = useState(() => tabs.find((t) => t.id === cur)?.url || '')
+  // Impostazioni aggiornate: la prima scheda, se è ancora vuota o sulla vecchia pagina iniziale, segue la nuova.
+  useEffect(() => {
+    const before = home.url
+    refreshHome().then(() => {
+      if (home.url === before) return
+      setTabs((l) => l.length === 1 && (!l[0].url || l[0].url === before) && !saved.touched
+        ? [{ ...l[0], url: home.url, title: home.url ? '' : 'Nuova scheda', loading: !!home.url }] : l)
+      setAddress((a) => (!a || a === before ? home.url : a))
+    })
+  }, [])
   useEffect(() => { saved.tabs = tabs; saved.cur = cur }, [tabs, cur])
-  const [menu, setMenu] = useState(false)
   const [overlay, setOverlay] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [sel, setSel] = useState(null)
@@ -80,7 +95,7 @@ export default function NativeBrowser({ active, onOpenHistory, onOpenSettings, o
   const tabsRef = useRef(tabs)
   tabsRef.current = tabs
   const tab = tabs.find((t) => t.id === cur) || tabs[0]
-  const frozen = menu || overlay || selecting
+  const frozen = overlay || selecting
   frozenRef.current = frozen
 
   const patch = useCallback((id, p) => setTabs((l) => l.map((t) => (t.id === id ? { ...t, ...(typeof p === 'function' ? p(t) : p) } : t))), [])
@@ -91,6 +106,8 @@ export default function NativeBrowser({ active, onOpenHistory, onOpenSettings, o
   }
   const show = useCallback((id, url) => {
     if (!holder.current) return Promise.resolve()
+    if (url == null && !started.has(id)) url = tabsRef.current.find((t) => t.id === id)?.url || null
+    if (url) started.add(id)
     return invoke('browser_view_show', { tab: id, url: url ?? null, bounds: bounds() }).catch((e) => setNote(String(e)))
   }, [])
 
@@ -118,7 +135,14 @@ export default function NativeBrowser({ active, onOpenHistory, onOpenSettings, o
     const decode = (img) => (img ? new Promise((r) => { const im = new Image(); im.onload = im.onerror = () => r(img); im.src = img }) : Promise.resolve(null))
     const later = (f) => requestAnimationFrame(() => requestAnimationFrame(() => { if (!gone) f() }))
     const show = (src) => { if (!gone && src) setShot(src) }
-    const park = () => invoke('browser_view_park', { keep: true }).catch(() => {})
+    // Prima la vista esce solo dalla finestra e continua a disegnare: chiudendo un menu torna subito, senza il
+    // fotogramma bianco di una WebView2 nascosta e ridisegnata. Se il blocco dura, si parcheggia davvero.
+    let sleep = 0
+    const park = () => {
+      invoke('browser_view_stash', { tab: id }).catch(() => {})
+      clearTimeout(sleep)
+      sleep = setTimeout(() => { if (!gone) invoke('browser_view_park', { keep: true }).catch(() => {}) }, 4000)
+    }
     const capture = () => invoke('browser_view_capture', { tab: id }).catch(() => null).then(decode)
     if (!sh?.img) {
       // Nessuna immagine pronta (pagina appena aperta): la vista resta finché la cattura non è pronta.
@@ -133,7 +157,7 @@ export default function NativeBrowser({ active, onOpenHistory, onOpenSettings, o
           .then(capture).then((src) => { if (gone) return; show(src); if (src) { sh.img = src; sh.key = k } later(park) }))
       }))
     }
-    return () => { gone = true }
+    return () => { gone = true; clearTimeout(sleep) }
   }, [frozen, cur, selecting])
 
   useEffect(() => {
@@ -234,19 +258,21 @@ export default function NativeBrowser({ active, onOpenHistory, onOpenSettings, o
   const go = (value) => {
     const target = omniboxTarget(value)
     if (!target) return
+    saved.touched = true
     editing.current = false
     holder.current?.focus()
     patch(cur, { url: target, loading: true, challenge: null, next: null })
     setAddress(target)
     show(cur, target)
   }
-  const openTab = () => { const t = newTab(); setTabs((l) => [...l, t]); setCur(t.id); setAddress('') }
+  const openTab = () => { const t = newTab(home.url); setTabs((l) => [...l, t]); setCur(t.id); setAddress(home.url) }
   const closeTab = (id) => {
     delete shots.current[id]
+    started.delete(id)
     invoke('browser_view_close', { tab: id }).catch(() => {})
     setTabs((l) => {
       const rest = l.filter((t) => t.id !== id)
-      if (!rest.length) { const t = newTab(); setCur(t.id); setAddress(''); return [t] }
+      if (!rest.length) { const t = newTab(home.url); setCur(t.id); setAddress(home.url); return [t] }
       if (id === cur) { setCur(rest[rest.length - 1].id); setAddress(rest[rest.length - 1].url) }
       return rest
     })
@@ -314,13 +340,8 @@ export default function NativeBrowser({ active, onOpenHistory, onOpenSettings, o
         <button className={`icon-btn sm ${selecting ? 'on' : ''}`} disabled={!tab.url}
           title="Richiedi modifiche: trascina un riquadro sulla pagina e fai una domanda al modello"
           onClick={() => { setSelecting((v) => !v); setSel(null) }}><ScanText size={14} /></button>
-        <div style={{ position: 'relative' }}>
-          <button className="icon-btn sm" title="Altro" onClick={() => setMenu(!menu)}><MoreHorizontal size={14} /></button>
-          <Popover open={menu} onClose={() => setMenu(false)} style={{ top: 34, right: 0, width: 230, padding: 6 }}>
-            <div className="menu-item" onClick={() => { setMenu(false); onOpenHistory?.() }}><History size={15} className="muted" /> Cronologia</div>
-            <div className="menu-item" onClick={() => { setMenu(false); onOpenSettings?.() }}><Settings size={15} className="muted" /> Impostazioni del browser</div>
-          </Popover>
-        </div>
+        <button className="icon-btn sm" data-tip="Cronologia" aria-label="Cronologia" onClick={() => onOpenHistory?.()}><History size={14} /></button>
+        <button className="icon-btn sm" data-tip="Impostazioni del browser" aria-label="Impostazioni del browser" onClick={() => onOpenSettings?.()}><Settings size={14} /></button>
       </div>
       {selecting && <div className="browser-note tiny"><ScanText size={13} /> Trascina un riquadro sulla parte della pagina da citare.</div>}
       {alarm && <div className="browser-note warn tiny"><ShieldAlert size={13} /> {alarm.state === 'interstitial'
@@ -336,7 +357,7 @@ export default function NativeBrowser({ active, onOpenHistory, onOpenSettings, o
             <button className="btn sm danger" onClick={() => decideDownload(d.id, false)}><X size={14} /> Nega</button>
           </div>
         </div>))}
-      <div className="native-holder" ref={holder} tabIndex={-1}>
+      <div className={`native-holder ${frozen && !shot ? 'waiting' : ''}`} ref={holder} tabIndex={-1}>
         {frozen && shot && <div className={`native-shot ${selecting ? 'selecting' : ''}`}
           onMouseDown={(e) => { if (selecting) { const p = point(e); setSel({ x1: p.x, y1: p.y, x2: p.x, y2: p.y, w: p.w, h: p.h }) } }}
           onMouseMove={(e) => { if (selecting && sel) { const p = point(e); setSel((s) => s && { ...s, x2: p.x, y2: p.y }) } }}

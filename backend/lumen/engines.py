@@ -22,7 +22,7 @@ import psutil
 
 from . import db, models_hub
 from .config import CREATE_NO_WINDOW, DATA_DIR, find_llama_server, find_strata, load_settings
-from . import engine_info, extensa, strata
+from . import engine_info, extensa, moe_auto, strata
 
 KV_TYPES = ["f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl"]
 
@@ -66,7 +66,7 @@ LLAMA_FIELDS = [
     F("n_cpu_moe", "Expert su CPU (primi N layer)", "int", 0, "-ncmoe",
       "Sposta in RAM gli expert dei primi N layer. 0 = disattivo.", "moe", min=0, max=128, step=1, slider=True, omit=0),
     F("moe_cache_mib", "Cache expert in VRAM", "text", "", "--moe-cache-mib",
-      "MiB di VRAM per gli expert più usati, oppure 'auto'.", "moe", choices=["", "auto", "1024", "2048"]),
+      "MiB di VRAM per gli expert più usati, oppure 'auto' (Lumen la misura prima dell'avvio).", "moe", choices=["", "auto", "1024", "2048"]),
     F("moe_cache_cpu_share", "Quota miss calcolata su CPU", "float", 0, "--moe-cache-cpu-share",
       "Quota degli expert non in cache calcolati dalla CPU invece di copiarli in VRAM. 0 = default.", "moe",
       min=0, max=1, step=0.05, slider=True, omit=0),
@@ -361,6 +361,21 @@ def has_lookup_table(model: dict) -> bool:
     return bool(model.get("ngram_ssd")) or str((model.get("meta") or {}).get("architecture") or "").startswith("qwen4")
 
 
+def _moe_cache_auto(cmd: list[str]) -> bool:
+    return "--moe-cache-mib" in cmd and cmd[cmd.index("--moe-cache-mib") + 1:][:1] == ["auto"]
+
+
+def _mmproj_on_gpu_mib(cmd: list[str]) -> int:
+    """Il proiettore della visione occupa VRAM se non è tenuto sulla CPU: va tolto dallo spazio per la cache."""
+    for flag in ("-mm", "--mmproj"):
+        if flag in cmd and "--no-mmproj-offload" not in cmd:
+            try:
+                return Path(cmd[cmd.index(flag) + 1]).stat().st_size // (1024 * 1024)
+            except (OSError, IndexError):
+                return 0
+    return 0
+
+
 def command_for(engine: str, model: dict | None, params: dict[str, Any], for_preview: bool = False) -> list[str]:
     settings = load_settings()
     port = int(settings["engines"][engine]["port"])
@@ -638,6 +653,14 @@ class EngineManager:
         await self._stop_locked()
         self.logs.clear()
         self._log("$ " + preview(engine, model, params))
+        if engine == "llamacpp" and _moe_cache_auto(cmd):
+            # Misurata adesso, con il modello precedente già scaricato: la VRAM libera è quella vera.
+            self._log("[lumen] Misuro la VRAM per la cache expert automatica…")
+            cmd, note = await asyncio.to_thread(moe_auto.resolve, cmd, (model or {}).get("meta") or {},
+                                                engine_env(cmd[0], engine, params), _mmproj_on_gpu_mib(cmd))
+            if note:
+                self._log(note)
+            self._log("$ " + subprocess.list2cmdline(cmd))
         self.state = {
             "status": "starting", "engine": engine, "port": port, "started_at": time.time(),
             "model_id": model["id"] if model else None,

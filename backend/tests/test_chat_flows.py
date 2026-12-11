@@ -18,7 +18,7 @@ from unittest.mock import AsyncMock, patch
 
 from httpx import ASGITransport, AsyncClient, MockTransport, Response
 
-from lumen import api_endpoints, attachment_context, audio_transcription, chat, codex_app_server, config, db, engines, image_generation, main, mcp_client, memory, models_hub, native_protocols, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
+from lumen import api_endpoints, attachment_context, audio_transcription, chat, codex_app_server, config, db, engines, image_generation, main, mcp_client, memory, memory_files, memory_private, models_hub, native_protocols, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
 from lumen import embeddings, media_clips, model_comparison, semantic_index, tool_benchmark
 
 
@@ -28,7 +28,10 @@ class ChatFlows(unittest.IsolatedAsyncioTestCase):
         self.data = data
         self.enterContext(patch.object(db, "DB_PATH", data / "test.db"))
         self.enterContext(patch.object(config, "SETTINGS_PATH", data / "settings.json"))
+        # Titoli automatici spenti: niente modello piccolo avviato dai test (provati in test_chat_titles).
+        self.enterContext(patch("lumen.chat_titles.settings", return_value={"auto_title": False, "title_model": ""}))
         self.enterContext(patch.object(tools, "DATA_DIR", data))
+        self.enterContext(patch.object(memory_files, "ROOT", data / "memory"))
         self.enterContext(patch.object(skills, "SKILLS_DIR", data / "skills"))
         self.enterContext(patch.object(rag, "UPLOADS_DIR", data / "uploads"))
         skills.SKILLS_DIR.mkdir()
@@ -202,7 +205,7 @@ class ChatFlows(unittest.IsolatedAsyncioTestCase):
         decisions = []
         sessions = []
 
-        async def interactive(prompt, model, session, cwd, effort, fresh, cancel):
+        async def interactive(prompt, model, session, cwd, effort, fresh, cancel, memory_mode=None):
             sessions.append((session, prompt, fresh()))
             decision = asyncio.get_running_loop().create_future()
             yield {"type": "native_approval", "id": "request-123", "name": "codex_command",
@@ -2374,7 +2377,7 @@ for line in sys.stdin:
             last = payload["messages"][-1]
             if planning:
                 self.assertIn("read_file", names)
-                self.assertTrue({"write_file", "delete_file", "run_python", "memory_save", "browser_open",
+                self.assertTrue({"write_file", "delete_file", "run_python", "memory_write", "browser_open",
                                  "mcp__test__execute", "copy_skill_file"}.isdisjoint(names))
                 if last["role"] == "user":
                     calls = [call("write_file", path="prova.txt", content="non deve scrivere"),
@@ -2741,37 +2744,31 @@ for line in sys.stdin:
             finally:
                 await turns.shutdown()
 
-    async def test_memory_index_backfills_older_database_and_updates(self):
-        path = self.data / "old.db"
-        with sqlite3.connect(path) as old:
-            old.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, project_id TEXT, source TEXT, created REAL)")
-            old.execute("INSERT INTO memories VALUES ('old','velocità iniziale',NULL,'user',123)")
-        old.close()
-        from threading import local
+    @staticmethod
+    def memory_file(path, description, body, name=None):
+        memory_files.apply({"op": "write", "path": path, "name": name or Path(path).stem,
+                            "description": description, "text": body})
 
-        with patch.object(db, "DB_PATH", path), patch.object(db, "_local", local()):
-            try:
-                db.init()
-                self.assertEqual(memory.search("velocita", None)[0]["id"], "old")
-                await main.edit_memory("old", {"content": "accelerazione iniziale", "pinned": True})
-                self.assertEqual(memory.search("velocita", None), [])
-                self.assertEqual(memory.search("accelerazione", None)[0]["pinned"], 1)
-                await main.del_memory("old")
-                self.assertEqual(memory.search("accelerazione", None), [])
-            finally:
-                db.conn().close()
+    async def test_legacy_memories_become_files_once(self):
+        project = await main.create_project({"name": "Rimborsi"})
+        db.execute("INSERT INTO memories(id, content, project_id, source, created) VALUES ('g','Preferisce il tè',NULL,'user',1)")
+        db.execute("INSERT INTO memories(id, content, project_id, source, created) VALUES ('p','Usa il modulo R-182',?,'user',2)",
+                   (project["id"],))
+        self.assertEqual(memory_files.migrate_legacy(), 2)
+        self.assertEqual(memory_files.migrate_legacy(), 0)
+        self.assertIn("- Preferisce il tè", memory_files.read("topics/notes.md")["body"])
+        self.assertIn("- Usa il modulo R-182", memory_files.read("projects/Rimborsi/notes.md")["body"])
+        self.assertEqual(memory_files.project_folder(db.row("SELECT * FROM projects WHERE id=?", (project["id"],))), "Rimborsi")
 
-    async def test_memory_scope_and_disabled_recall_on_normal_turn(self):
+    async def test_memory_files_reach_prompt_with_index_tools_and_project_scope(self):
         a = await main.create_project({"name": "A"})
-        b = await main.create_project({"name": "B"})
+        await main.create_project({"name": "B"})
         await main.update_chat(self.cid, {"project_id": a["id"]})
-        memory.add("taratura globale", None, pinned=True)
-        memory.add("taratura progetto B", b["id"], pinned=True)
-        await tools.memory_save(tools.Ctx(self.cid, a), "taratura progetto A")
-        global_query = await tools.memory_search(tools.Ctx(self.cid, None), "taratura")
-        self.assertIn("taratura globale", global_query.text)
-        self.assertNotIn("taratura progetto", global_query.text)
-        self.assertEqual([source["kind"] for source in global_query.sources], ["memory"])
+        self.memory_file("profile.md", "Chi è l'utente", "- Studente di ingegneria")
+        self.memory_file("topics/taratura.md", "Taratura degli strumenti", "- Tarare ogni lunedì")
+        self.memory_file("projects/A/index.md", "Progetto A: banco prova", "- Banco prova motori")
+        self.memory_file("projects/A/note.md", "Note di A", "- Coppia massima 40 Nm")
+        self.memory_file("projects/B/index.md", "Progetto B: riduttore", "- Riduttore a due stadi")
         payloads = []
 
         async def local_stream(payload, run):
@@ -2783,23 +2780,35 @@ for line in sys.stdin:
             await self.turn("Come fare la taratura?", "local", tools=["memory"])
             await self.turn("Come fare la taratura?", "local", tools=["memory"], use_memory=False)
         prompt = payloads[0]["messages"][0]["content"]
-        self.assertIn("taratura progetto A", prompt)
-        self.assertIn("taratura globale", prompt)
-        self.assertNotIn("taratura progetto B", prompt)
-        self.assertNotIn("taratura globale", payloads[1]["messages"][0]["content"])
-        self.assertNotIn("memory_search", [s["function"]["name"] for s in payloads[1].get("tools", [])])
-        self.assertEqual(tools.decision("memory_save", "ask"), "ask")
+        self.assertIn("- Studente di ingegneria", prompt)
+        self.assertIn("- topics/taratura.md — Taratura degli strumenti", prompt)
+        self.assertIn("- projects/A/note.md — Note di A", prompt)
+        self.assertIn("- projects/B/ — Progetto B: riduttore (1 file)", prompt)
+        self.assertNotIn("Riduttore a due stadi", prompt)
+        self.assertIn("- Tarare ogni lunedì", prompt)
+        names = [s["function"]["name"] for s in payloads[0]["tools"]]
+        self.assertTrue({"memory_read", "memory_search", "memory_write", "memory_append", "memory_replace"} <= set(names))
+        self.assertNotIn("Studente di ingegneria", payloads[1]["messages"][0]["content"])
+        self.assertNotIn("memory_read", [s["function"]["name"] for s in payloads[1].get("tools", [])])
+        self.assertEqual(tools.decision("memory_write", "ask"), "ask")
+        self.assertEqual(tools.decision("memory_read", "ask"), "allow")
         self.assertFalse((await main.get_chat(self.cid))["chat"]["meta"]["options"]["use_memory"])
+        ctx = tools.Ctx(self.cid, a)
+        other = await tools.memory_read(ctx, "projects/B/index.md")
+        self.assertIn("Riduttore a due stadi", other.text)
+        self.assertEqual(other.sources[0]["path"], "projects/B/index.md")
+        self.assertIn("projects/B/index.md", await tools.memory_read(ctx, "projects/B"))
+        self.assertIn("Aggiornato", await tools.memory_append(ctx, "projects/A/note.md", "- Giri massimi 6000"))
+        self.assertIn("- Coppia massima 40 Nm\n- Giri massimi 6000", memory_files.read("projects/A/note.md")["body"])
+        found = await tools.memory_search(ctx, "giri massimi")
+        self.assertEqual(found.sources[0]["path"], "projects/A/note.md")
+        with self.assertRaises(ValueError):
+            await tools.memory_replace(ctx, "projects/A/note.md", "testo assente", "x")
 
-    async def test_semantic_memory_in_normal_prompt_respects_scope_and_edits(self):
-        project = await main.create_project({"name": "Rimborsi"})
-        other = await main.create_project({"name": "Separato"})
-        await main.update_chat(self.cid, {"project_id": project["id"]})
-        value = "Per le missioni si richiede un indennizzo tramite il modulo R-182."
-        recalled = memory.add(value, project["id"])
-        private = memory.add("Indennizzo riservato del progetto separato.", other["id"])
-        for i in range(5):
-            memory.add(f"Promemoria ordinario {i}", project["id"])
+    async def test_semantic_memory_recall_follows_file_edits(self):
+        self.memory_file("topics/rimborsi.md", "Rimborsi delle trasferte", "Per le missioni si richiede un indennizzo con il modulo R-182.")
+        for i in range(4):
+            self.memory_file(f"topics/varie-{i}.md", "Varie", f"Promemoria ordinario {i}")
         model = embeddings.Model(self.data / "embeddinggemma-2-Q8_0.gguf", None, "memory-test")
         hit = embeddings.VECTOR.pack(1, *([0] * 255))
         miss = embeddings.VECTOR.pack(0, 1, *([0] * 254))
@@ -2817,62 +2826,96 @@ for line in sys.stdin:
               patch.object(embeddings.encoder, "encode", side_effect=encode),
               patch.object(chat, "stream_local", local_stream),
               patch.object(chat.manager, "state", {"status": "ready"})):
-            self.assertTrue(memory.index_batch(model))
+            while memory_files.index_batch(model):
+                pass
             await self.turn(question, "local", tools=["memory"])
-            self.assertIn(value, payloads[0]["messages"][0]["content"])
-            self.assertNotIn(private["content"], payloads[0]["messages"][0]["content"])
+            self.assertIn("[topics/rimborsi.md] Per le missioni", payloads[0]["messages"][0]["content"])
             async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
-                scoped = await api.get("/api/memories/search", params={"q": question, "scope": project["id"]})
-                self.assertEqual(scoped.json(), [{"id": recalled["id"], "semantic": True}])
-            await main.edit_memory(recalled["id"], {"project_id": other["id"]})
-            self.assertFalse(memory.search(question, project["id"]))
-            await main.edit_memory(recalled["id"], {"content": "Promemoria sostituito."})
-            self.assertIsNone(db.row("SELECT 1 FROM memory_vectors WHERE memory_id=?", (recalled["id"],)))
-            self.assertEqual([m["id"] for m in memory.search(question, other["id"])], [private["id"]])
-            await main.del_memory(private["id"])
-            self.assertIsNone(db.row("SELECT 1 FROM memory_vectors WHERE memory_id=?", (private["id"],)))
+                found = (await api.get("/api/memory/search", params={"q": question})).json()
+                self.assertEqual(found[0], {"path": "topics/rimborsi.md", "semantic": True})
+            old = db.row("SELECT id FROM memory_chunks WHERE path='topics/rimborsi.md'")["id"]
+            memory_files.apply({"op": "replace", "path": "topics/rimborsi.md", "old": "R-182", "new": "R-333"})
+            self.assertIsNone(db.row("SELECT 1 FROM memory_chunk_vectors WHERE chunk_id=?", (old,)))
+            memory_files.apply({"op": "delete", "path": "topics/rimborsi.md"})
+            self.assertIsNone(db.row("SELECT 1 FROM memory_chunks WHERE path='topics/rimborsi.md'"))
 
-    async def test_cli_memory_recall_changes_per_turn_without_reusing_a_session_after_an_edit(self):
-        reminder = memory.add("Per una missione usa il modulo R-182.", None)
-        for i in range(5):
-            memory.add(f"Promemoria ordinario {i}", None)
-        model = embeddings.Model(self.data / "embeddinggemma-2-Q8_0.gguf", None, "memory-test")
-        hit = embeddings.VECTOR.pack(1, *([0] * 255))
-        miss = embeddings.VECTOR.pack(0, 1, *([0] * 254))
+    async def test_cli_memory_keeps_session_until_index_changes_and_attaches_server(self):
+        self.memory_file("topics/missioni.md", "Missioni", "Per una missione usa il modulo R-182.")
         calls = []
 
-        def encode(_, texts):
-            return [hit if "missione" in t or "soldi" in t else miss for t in texts]
-
-        async def cli_stream(pid, prompt, sub_model, session, cwd, effort, permission):
-            calls.append((prompt, session))
+        async def cli_stream(pid, prompt, sub_model, session, cwd, effort, permission, memory_mode=None):
+            calls.append((prompt, session, memory_mode))
             yield {"type": "session", "id": session or f"session-{len(calls)}"}
             yield {"type": "token", "text": "OK"}
             yield {"type": "done", "ok": True}
 
-        with (patch.object(embeddings, "installed", return_value=model),
-              patch.object(embeddings.encoder, "encode", side_effect=encode),
-              patch.object(chat.cli_providers, "stream", cli_stream)):
-            self.assertTrue(memory.index_batch(model))
+        with patch.object(chat.cli_providers, "stream", cli_stream):
             await self.turn("Ciao", tools=["memory"])
-            await self.turn("Come farmi restituire i soldi?", tools=["memory"])
-            self.assertNotIn("R-182", calls[0][0])
+            await self.turn("Quale modulo per la missione?", tools=["memory"])
+            self.assertIn("- topics/missioni.md — Missioni", calls[0][0])
             self.assertEqual(calls[1][1], "session-1")
-            self.assertIn("R-182", calls[1][0])
+            self.assertIn("[topics/missioni.md] Per una missione", calls[1][0])
+            self.assertEqual({c[2] for c in calls}, {"write"})
             assistant = [m for m in chat.history(self.cid) if m["role"] == "assistant"]
-            self.assertNotIn(reminder["id"], [s["memory_id"] for s in assistant[0]["meta"]["sources"]])
-            self.assertEqual([s["memory_id"] for s in assistant[1]["meta"]["sources"]], [reminder["id"]])
-            await main.edit_memory(reminder["id"], {"content": "Procedura archiviata."})
-            await self.turn("Dove sono i soldi?", tools=["memory"])
-            self.assertIsNone(calls[2][1])
-            self.assertNotIn("R-182", calls[2][0])
+            self.assertEqual([s["path"] for s in assistant[1]["meta"]["sources"]], ["topics/missioni.md"])
+            memory_files.apply({"op": "append", "path": "topics/missioni.md", "text": "- Rimborso entro 30 giorni"})
+            await self.turn("E poi?", tools=["memory"])
+            self.assertEqual(calls[2][1], "session-1")
+            memory_files.apply({"op": "describe", "path": "topics/missioni.md", "description": "Missioni e rimborsi"})
+            await self.turn("Ricapitola", tools=["memory"])
+            self.assertIsNone(calls[3][1])
+            await self.turn("Senza memoria", tools=[], use_memory=False)
+            self.assertIsNone(calls[4][2])
+        claude = chat.cli_providers._cmd("claude", "claude", "", "", None, "ask", "write")
+        self.assertIn('{"autoMemoryEnabled": false}', claude)
+        config = json.loads(claude[claude.index("--mcp-config") + 1])
+        self.assertEqual(config["mcpServers"]["lumen-memoria"]["args"], ["-m", "lumen.memory_mcp"])
+        self.assertIn("--allowedTools=mcp__lumen-memoria", claude)
+        codex = chat.cli_providers._cmd("codex", "codex", "", "", None, "ask", "read")
+        self.assertIn("features.memories=false", codex)
+        self.assertIn('mcp_servers.lumen_memoria.args=["-m", "lumen.memory_mcp", "--read-only"]', codex)
+        self.assertNotIn("--mcp-config", chat.cli_providers._cmd("claude", "claude", "", "", None, "ask", None))
 
-    async def test_memory_sources_resolve_only_visible_current_records_without_snapshot_text(self):
-        project = await main.create_project({"name": "Rimborsi"})
-        other = await main.create_project({"name": "Separato"})
-        await main.update_chat(self.cid, {"project_id": project["id"]})
-        item = memory.add("Usa sempre il modulo R-182.", project["id"], pinned=True)
-        memory.add("Procedura privata del secondo progetto.", other["id"], pinned=True)
+    async def test_private_memory_reaches_only_local_models(self):
+        memory_private.save("## Moodle\n- Username: studente\n- Password: segreta123")
+        payloads, cli_prompts = [], []
+
+        async def local_stream(payload, run):
+            payloads.append(payload)
+            if len(payloads) == 1:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "priv1",
+                        "function": {"name": "private_read", "arguments": "{}"}}]}}]}
+            else:
+                yield {"choices": [{"delta": {"content": "Uso la password segreta123 per entrare."}}]}
+
+        async def cli_stream(pid, prompt, sub_model, session, cwd, effort, permission, memory_mode=None):
+            cli_prompts.append(prompt)
+            yield {"type": "token", "text": "OK"}
+            yield {"type": "done", "ok": True}
+
+        with (patch.object(chat, "stream_local", local_stream),
+              patch.object(chat.manager, "state", {"status": "ready"}),
+              patch.object(chat.cli_providers, "stream", cli_stream)):
+            await self.turn("Entra in Moodle", "local", tools=["memory"], permission_mode="full")
+            await self.turn("Riassumi la chat", "cli:codex", tools=["memory"])
+        names = {s["function"]["name"] for s in payloads[0]["tools"]}
+        self.assertTrue({"private_read", "private_append", "private_replace"} <= names)
+        self.assertIn("File privato (solo modelli locali)", payloads[0]["messages"][0]["content"])
+        self.assertIn("segreta123", json.dumps(payloads[1]["messages"]))
+        self.assertTrue(cli_prompts)
+        self.assertNotIn("segreta123", cli_prompts[0])
+        self.assertNotIn("private_read", cli_prompts[0].split("Riassumi la chat")[-1])
+        self.assertNotIn("segreta123", json.dumps(chat.history(self.cid)))
+        self.assertIn("segreta123", json.dumps(chat.history(self.cid, private=True)))
+        self.assertEqual(tools.decision("private_append", "full"), "ask")
+        self.assertEqual(tools.decision("private_read", "ask"), "allow")
+        with self.assertRaises(PermissionError):
+            await tools.private_read(tools.Ctx(self.cid, None))
+        cloud = memory.prompt("Moodle", None, private=False).text
+        self.assertNotIn("File privato (solo", cloud)
+
+    async def test_memory_sources_follow_current_file_content(self):
+        self.memory_file("preferences.md", "Come rispondere", "- Usa sempre il modulo R-182.")
 
         async def local_stream(payload, run):
             yield {"choices": [{"delta": {"content": "OK"}}]}
@@ -2883,7 +2926,7 @@ for line in sys.stdin:
             await self.turn("E adesso?", "local", tools=["memory"], use_memory=False)
         first, second = [m for m in chat.history(self.cid) if m["role"] == "assistant"]
         refs = first["meta"]["sources"]
-        self.assertEqual([s["memory_id"] for s in refs], [item["id"]])
+        self.assertEqual([s["path"] for s in refs], ["preferences.md"])
         self.assertNotIn("R-182", json.dumps(refs))
         self.assertNotIn("sources", second["meta"])
         ref = refs[0]["ref"]
@@ -2891,14 +2934,14 @@ for line in sys.stdin:
         url = f"/api/chats/{self.cid}/memory-sources"
         async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
             response = (await api.get(url)).json()
-            self.assertEqual((response[ref]["status"], response[ref]["snippet"]), ("available", item["content"]))
+            self.assertEqual((response[ref]["status"], response[ref]["snippet"]), ("available", "- Usa sempre il modulo R-182."))
             self.assertEqual((await api.get(f"/api/chats/{another_chat}/memory-sources")).json(), {})
-            await main.edit_memory(item["id"], {"content": "La nuova procedura usa R-333."})
+            memory_files.apply({"op": "replace", "path": "preferences.md", "old": "R-182", "new": "R-333"})
             changed = (await api.get(url)).json()[ref]
             self.assertEqual(changed["status"], "updated")
             self.assertNotIn("snippet", changed)
-            await main.edit_memory(item["id"], {"project_id": other["id"]})
-            self.assertEqual((await api.get(url)).json()[ref], {"status": "unavailable"})
+            memory_files.apply({"op": "delete", "path": "preferences.md"})
+            self.assertEqual((await api.get(url)).json()[ref]["status"], "unavailable")
             db.execute("UPDATE messages SET active=0 WHERE id=?", (first["id"],))
             self.assertEqual((await api.get(url)).json(), {})
 

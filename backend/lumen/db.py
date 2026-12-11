@@ -185,9 +185,11 @@ def init() -> None:
             "WHERE rowid NOT IN (SELECT rowid FROM memory_fts)"
         )
     chat_search.init(c)
-    from . import attachment_context, schedules
+    from . import attachment_context, memory_files, memory_jobs, schedules
     attachment_context.init(c)
     schedules.init(c)
+    memory_files.init(c)
+    memory_jobs.init(c)
 
 
 def new_id() -> str:

@@ -16,6 +16,24 @@ const ROWS = [
     options: [{ value: 'ask', label: 'Chiedi ogni volta' }, { value: 'never', label: 'Mai' }] },
 ]
 
+export const DEFAULT_HOME = 'https://duckduckgo.com/'
+
+/** Pagina iniziale delle nuove schede: si salva uscendo dal campo o con Invio. */
+function HomePageRow({ value, onSave }) {
+  const [text, setText] = useState(value ?? DEFAULT_HOME)
+  useEffect(() => { setText(value ?? DEFAULT_HOME) }, [value])
+  const commit = () => { if (text.trim() !== (value ?? DEFAULT_HOME)) onSave(text.trim()) }
+  return (
+    <div className="list-row">
+      <div className="grow"><div style={{ fontWeight: 500 }}>Pagina iniziale</div>
+        <div className="tiny muted">Si apre in ogni nuova scheda. Lascia vuoto per una scheda bianca.</div></div>
+      <input className="input" style={{ width: 260 }} value={text} placeholder="Scheda vuota" onChange={(e) => setText(e.target.value)}
+        onBlur={commit} onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur() }} />
+      {(value ?? DEFAULT_HOME) !== DEFAULT_HOME && <button className="btn sm" onClick={() => onSave(DEFAULT_HOME)}>DuckDuckGo</button>}
+    </div>
+  )
+}
+
 export default function BrowserSettings() {
   const { toast } = useApp()
   const [cfg, setCfg] = useState(null)
@@ -42,6 +60,7 @@ export default function BrowserSettings() {
     <>
       <div className="section-title"><Monitor size={15} /> Browser · permessi dell’agente</div>
       <div className="card" style={{ overflow: 'hidden' }}>
+        <HomePageRow value={cfg.home_page} onSave={(home_page) => save({ home_page })} />
         <div className="list-row">
           <div className="grow"><div style={{ fontWeight: 500 }}>Navigazione</div>
             <div className="tiny muted">Siti che il modello può aprire. Localhost, rete privata e file locali restano sempre esclusi.</div></div>

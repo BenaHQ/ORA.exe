@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Brain, Check, ChevronDown } from 'lucide-react'
 import { useApp } from './store'
 import { Popover } from './ui'
-import { cliChoice, cliEffortItems, cliProvider, localEffort, localEffortItems, ollamaThinkingLabel } from './effort'
+import { cliChoice, cliEffortItems, cliProvider, localEffort, resolveEffort, localEffortItems, ollamaThinkingLabel } from './effort'
 import { findLocalModel, localSelection, localValue } from './localModels'
 import { apiSelection } from './endpoints'
 
@@ -21,7 +21,7 @@ export default function EffortPicker() {
     const choice = cliChoice(options, provider)
     if (!choice.entry?.efforts?.length) return null
     items = cliEffortItems(choice.entry)
-    value = choice.effort
+    value = resolveEffort(items, choice.effort, choice.entry.default_effort)
     title = `${provider.name} · ${choice.entry.label}`
     pick = (effort) => setOptions((o) => ({
       ...o, cli: { ...(o.cli || {}), [provider.id]: { ...((o.cli || {})[provider.id] || {}), model: choice.model, effort } },
@@ -29,10 +29,10 @@ export default function EffortPicker() {
   } else if (remote) {
     const values = remote.endpoint?.protocol === 'ollama' && remote.capabilities?.thinking_values
     if (!values?.length) return null
-    items = [{ value: '', label: 'Predefinito' }, ...values.map((think) => ({
+    items = [...values].sort((a, b) => (b === false) - (a === false)).map((think) => ({
       value: `ollama:${JSON.stringify(think)}`, label: ollamaThinkingLabel(think),
-    }))]
-    value = items.some((item) => item.value === options.effort) ? options.effort : ''
+    }))
+    value = resolveEffort(items, options.effort, 'ollama:true')
     title = remote.modelId
     source = 'Livelli dichiarati dal modello in Ollama.'
     pick = (effort) => setOptions({ effort, thinking: effort !== 'ollama:false' })
@@ -48,8 +48,8 @@ export default function EffortPicker() {
     const caps = strataCaps ?? (current ? engine.reasoning : null) ?? model?.meta?.reasoning ?? null
     items = localEffortItems(caps)
     const cur = localEffort(options)
-    // un livello scelto per un altro modello e non accettato da questo vale come "predefinito"
-    value = items.some((i) => i.value === cur) ? cur : ''
+    // vale l'ultima scelta; se questo modello non la accetta, il suo livello predefinito
+    value = resolveEffort(items, cur, caps?.default)
     title = model?.name || (current ? engine.model_name : null) || 'Modello locale'
     source = strataCaps ? 'Livelli supportati da Strata per questo modello.'
       : engineId === 'extensa' ? 'Livelli supportati da Extensa.' : 'Livelli letti dal chat template del modello.'
@@ -59,13 +59,13 @@ export default function EffortPicker() {
   return (
     <div style={{ position: 'relative' }}>
       <button className={`chip ${value !== 'off' && value !== 'ollama:false' ? 'on' : ''}`} title="Livello di ragionamento" onClick={() => setOpen(!open)}>
-        <Brain size={14} /> {value === '' ? 'Ragionamento' : items.find((item) => item.value === value)?.label} <ChevronDown size={12} />
+        <Brain size={14} /> {items.find((item) => item.value === value)?.label || 'Ragionamento'} <ChevronDown size={12} />
       </button>
       <Popover open={open} onClose={() => setOpen(false)} style={{ bottom: 40, left: 0, width: 240, padding: 6 }}>
         <div className="menu-head ellipsis" title={title}>Ragionamento · {title}</div>
         {items.map((i) => (
           <div key={i.value} className="menu-item" style={{ cursor: 'pointer' }} onClick={() => { pick(i.value); setOpen(false) }}>
-            <span className="grow">{i.label}{i.hint && <span className="faint"> · {i.hint}</span>}</span>
+            <span className="grow">{i.label}</span>
             {i.value === value && <Check size={14} className="muted" />}
           </div>
         ))}

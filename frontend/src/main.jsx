@@ -5,8 +5,11 @@ import '@fontsource-variable/space-grotesk'
 import '@fontsource/jetbrains-mono/400.css'
 import '@fontsource/jetbrains-mono/600.css'
 import './styles.css'
+import { applyAppearance } from './appearance'
 import { AppProvider } from './store'
 import App from './App'
+
+applyAppearance()
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>

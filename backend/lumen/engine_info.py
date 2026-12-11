@@ -59,7 +59,10 @@ LLAMA_INFO = {
     "moe_cache_mib": (
         "Riserva questa quantità di VRAM come cache per gli expert usati più spesso, mentre gli altri restano in RAM. "
         "Funziona bene perché in una conversazione pochi expert vengono scelti molto più spesso degli altri. "
-        "'auto' usa la VRAM rimasta libera. Più cache = più hit sulla GPU = più velocità."
+        "'auto': prima dell'avvio Lumen misura la VRAM con llama-fit-params (tutti gli expert in RAM) e dà alla cache "
+        "quella che resta, lasciando il margine del fit. La salta se la divisione per layer terrebbe già in VRAM "
+        "almeno l'80% degli expert o se lo spazio è sotto il minimo utile; il contesto non viene mai ridotto. "
+        "Più cache = più hit sulla GPU = più velocità."
     ),
     "moe_cache_cpu_share": (
         "Quando un expert non è nella cache VRAM, llama.cpp può copiarlo sulla GPU oppure calcolarlo direttamente sulla CPU. "

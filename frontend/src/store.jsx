@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from './api'
 import { activityChanges, notifyActivity } from './notifications'
+import { getAppearance, setAppearance, systemTheme, useAppearance } from './appearance'
 import { localValue } from './localModels'
 
 // Dopo una scelta dal selettore il modello si carica da solo, se nel frattempo non parte nessuna richiesta.
@@ -27,7 +28,7 @@ function parseRoute() {
   const [page, id] = path.split('/')
   const params = new URLSearchParams(query)
   const messageId = page === 'c' ? params.get('message') : null
-  const memoryId = page === 'memory' ? params.get('ricordo') : null
+  const memoryId = page === 'memory' ? params.get('file') : null
   return { page: page || 'chat', id: id || null, messageId, memoryId }
 }
 
@@ -74,11 +75,25 @@ export function AppProvider({ children }) {
     setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), kind === 'error' ? 6000 : 3200)
   }, [])
 
-  const setTheme = useCallback((t) => {
+  // Scelta esplicita del tema: smette di seguire quello di Windows (Impostazioni > Aspetto).
+  const applyTheme = useCallback((t) => {
     document.documentElement.dataset.theme = t
     try { localStorage.setItem('lumen-theme', t) } catch { /* empty */ }
     setThemeState(t)
   }, [])
+  const setTheme = useCallback((t) => {
+    if (getAppearance().followSystem) setAppearance({ followSystem: false })
+    applyTheme(t)
+  }, [applyTheme])
+  const appearance = useAppearance()
+  useEffect(() => {
+    if (!appearance.followSystem || !window.matchMedia) return
+    const mq = window.matchMedia('(prefers-color-scheme: light)')
+    const sync = () => applyTheme(systemTheme())
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [appearance.followSystem, applyTheme])
 
   const setOptions = useCallback((patch) => {
     setOptionsState((o) => {
@@ -131,14 +146,42 @@ export function AppProvider({ children }) {
     try { setExtensaModels(await api.get('/api/models/extensa')) } catch { /* empty */ } finally { mark('extensaModels') }
   }, [mark])
   const refreshChats = useCallback(async () => { try { setChats(await api.get('/api/chats')); mark('chats') } catch { /* empty */ } }, [mark])
+  // Il vecchio "Prompt di sistema" del pannello chat stava solo in questo browser: diventa l'istruzione globale.
+  const legacyPrompt = options.system_prompt
+  useEffect(() => {
+    if (!legacyPrompt?.trim()) return
+    api.get('/api/settings').then(async (s) => {
+      if (!(s.chat?.system_prompt || '').trim()) await api.put('/api/settings', { chat: { system_prompt: legacyPrompt } })
+      setOptions({ system_prompt: '' })
+    }).catch(() => {})
+  }, []) // eslint-disable-line
   const refreshProjects = useCallback(async () => { try { setProjects(await api.get('/api/projects')); mark('projects') } catch { /* empty */ } }, [mark])
   const refreshEngine = useCallback(async () => { try { setEngine(await api.get('/api/engine/status')) } catch { /* empty */ } }, [])
 
   useEffect(() => {
     refreshModels(); refreshExtensaModels(); refreshChats(); refreshProjects()
-    api.get('/api/providers').then((p) => { setProviders(p); mark('providers') }).catch(() => {})
+    // Claude non ha più la voce "Predefinito": si sceglie sempre un modello preciso.
+    api.get('/api/providers').then((p) => {
+      setProviders(p.map((item) => item.id === 'claude' ? { ...item, models: (item.models || []).filter((m) => m.id) } : item))
+      mark('providers')
+    }).catch(() => {})
     api.get('/api/endpoints').then((items) => { if (Array.isArray(items)) setEndpoints(items) }).catch(() => {})
   }, [refreshModels, refreshExtensaModels, refreshChats, refreshProjects, mark])
+
+  // Una scelta salvata che non è più nel catalogo della CLI passa al primo modello dell'elenco.
+  useEffect(() => {
+    setOptions((o) => {
+      let changed = false
+      const cli = { ...(o.cli || {}) }
+      for (const p of providers) {
+        const choice = cli[p.id]
+        if (!choice || !p.models?.length || p.models.some((m) => m.id === (choice.model || ''))) continue
+        cli[p.id] = { ...choice, model: p.models[0].id }
+        changed = true
+      }
+      return changed ? { ...o, cli } : o
+    })
+  }, [providers, setOptions])
 
   const strataSelected = options.model?.startsWith('local:strata:')
   const readyStrataId = engine.engine === 'strata' && engine.status === 'ready' ? engine.model_id : null

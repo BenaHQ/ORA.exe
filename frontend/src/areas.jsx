@@ -1,9 +1,9 @@
-import { BookOpen, Boxes, Brain, Cable, CalendarClock, Files, Plug, Puzzle, SlidersHorizontal, Sparkles, Workflow, LibraryBig, Blocks } from 'lucide-react'
+import { BookOpen, Palette as PaletteIcon, Settings, Boxes, Brain, Cable, CalendarClock, Files, Plug, Puzzle, SlidersHorizontal, Sparkles, Workflow, LibraryBig, Blocks } from 'lucide-react'
 import { useApp } from './store'
 
 /** Le quattro aree dello Studio: ogni pagina di configurazione appartiene a una sola. */
 export const AREAS = [
-  { id: 'models', label: 'Modelli ed engine', icon: Boxes, pages: [
+  { id: 'models', label: 'Modelli ed engine', icon: Boxes, hidden: true, pages: [
     { page: 'models', label: 'Libreria modelli', icon: Boxes },
     { page: 'engine', label: 'Engine e tuning', icon: SlidersHorizontal },
   ] },
@@ -17,6 +17,10 @@ export const AREAS = [
     { page: 'plugins', label: 'Plugin', icon: Puzzle },
     { page: 'tools', label: 'Tool e MCP', icon: Plug },
     { page: 'connectors', label: 'Connettori', icon: Cable },
+  ] },
+  { id: 'settings', label: 'Impostazioni', icon: Settings, hidden: true, pages: [
+    { page: 'settings', label: 'Generali', icon: Settings },
+    { page: 'appearance', label: 'Aspetto', icon: PaletteIcon },
   ] },
   { id: 'automations', label: 'Automazioni', icon: Workflow, pages: [
     { page: 'schedules', label: 'Attività pianificate', icon: CalendarClock },

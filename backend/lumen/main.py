@@ -5,6 +5,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import mimetypes
 import os
 import subprocess
@@ -26,7 +27,7 @@ from pydantic import BaseModel, Field, StrictInt, ValidationError
 from sse_starlette.sse import AppStatus, EventSourceResponse
 
 from . import chat as chatmod
-from . import chat_archive, chat_package
+from . import chat_archive, chat_package, chat_titles, memory_files, memory_guide, memory_jobs, memory_private
 from . import api_endpoints, audio_transcription, branches, chat_search, clarifications, cli_providers, connectors, db, engines, folder_access, guard, image_generation, mcp_client, memory, models_hub, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
 from . import auto_review, git_panel, github_review, model_comparison, open_with, plugins, project_instructions, remote_artifacts, remote_jobs, schedules, semantic_index, terminal, worktrees
 from . import app_identity, browser as browser_module, browser_policy
@@ -48,6 +49,13 @@ async def lifespan(app: FastAPI):
     model_comparison.recover()
     workspace.init()
     guard.init()
+    try:
+        await asyncio.to_thread(memory_guide.install)
+        await asyncio.to_thread(memory_files.migrate_legacy)
+        await asyncio.to_thread(memory_files.sync)
+        memory_jobs.recover()
+    except Exception:  # noqa: BLE001 - la memoria non deve impedire l'avvio
+        logging.getLogger(__name__).exception("Preparazione della memoria non riuscita")
     models_hub.downloads.restore()
     mcp_start = asyncio.create_task(mcp_manager.reload())
     indexing_stop = threading.Event()
@@ -63,6 +71,7 @@ async def lifespan(app: FastAPI):
         await turns.shutdown()
         await model_comparison.shutdown()
         await models_hub.downloads.close()
+        await asyncio.to_thread(chat_titles.helper.close)
         mcp_start.cancel()
         await asyncio.gather(mcp_start, indexing, return_exceptions=True)
         await mcp_manager.close()
@@ -735,12 +744,13 @@ async def projects():
 @app.post("/api/projects")
 async def create_project(body: dict = Body(...)):
     pid = db.new_id()
-    db.execute("INSERT INTO projects(id,name,instructions,folder,color,created,updated,skill_slugs,folder_policy,mcp_servers,instructions_file) "
-               "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-               (pid, body.get("name") or "Nuovo progetto", body.get("instructions", ""), body.get("folder", ""),
+    name = body.get("name") or "Nuovo progetto"
+    db.execute("INSERT INTO projects(id,name,instructions,folder,color,created,updated,skill_slugs,folder_policy,mcp_servers,instructions_file,memory_folder) "
+               "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+               (pid, name, body.get("instructions", ""), body.get("folder", ""),
                 body.get("color", "#17b88b"), db.now(), db.now(), _project_skills(body.get("skill_slugs")),
                 _project_policy(body.get("folder_policy")), _project_mcp(body.get("mcp_servers")),
-                _project_instructions_file(body.get("instructions_file"))))
+                _project_instructions_file(body.get("instructions_file")), memory_files.folder_name(name, pid)))
     return _project_out(db.row("SELECT * FROM projects WHERE id=?", (pid,)))
 
 
@@ -758,6 +768,8 @@ async def update_project(pid: str, body: dict = Body(...)):
         fields["mcp_servers"] = _project_mcp(body["mcp_servers"])
     if "instructions_file" in body:
         fields["instructions_file"] = _project_instructions_file(body["instructions_file"])
+    if body.get("memory_folder"):
+        fields["memory_folder"] = memory_files.folder_name(str(body["memory_folder"]))
     if any(key in fields and fields[key] != project[key] for key in ("folder", "folder_policy", "mcp_servers")) and _project_busy(pid):
         raise HTTPException(409, "Attendi la fine delle operazioni del progetto prima di cambiare cartella o permessi.")
     if fields:
@@ -1846,17 +1858,117 @@ async def expand_chat_context(cid: str):
 
 
 # ---------------------------------------------------------------- memoria
-@app.get("/api/memories")
-async def memories():
-    return db.rows("SELECT m.*, p.name AS project_name, c.id AS source_chat_id, c.title AS source_chat_title "
-                   "FROM memories m LEFT JOIN projects p ON p.id=m.project_id LEFT JOIN chats c ON c.id=m.chat_id "
-                   "ORDER BY m.pinned DESC, m.created DESC")
+def _memory_call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except (ValueError, OSError) as e:
+        raise HTTPException(400, str(e)) from e
 
 
-@app.get("/api/memories/search")
-async def search_memories(q: str = Query(max_length=4000), scope: str = "*"):
-    matches = await asyncio.to_thread(memory.search, q, None, limit=30, archive_scope=scope)
-    return [{"id": item["id"], "semantic": item.get("semantic", False)} for item in matches]
+@app.get("/api/memory/files")
+async def memory_list():
+    await asyncio.to_thread(memory_files.sync)
+    return {"files": await asyncio.to_thread(memory_files.list_files),
+            "folders": await asyncio.to_thread(memory_files.folders),
+            "root": str(memory_files.ROOT)}
+
+
+@app.get("/api/memory/file")
+async def memory_get(path: str = Query(max_length=300)):
+    item = await asyncio.to_thread(_memory_call, memory_files.read, path)
+    return JSONResponse({k: item[k] for k in ("path", "name", "description", "body", "mtime", "size", "category", "folder")},
+                        headers={"Cache-Control": "no-store"})
+
+
+class MemoryFileIn(BaseModel):
+    path: str = Field(min_length=1, max_length=300)
+    name: str = Field(default="", max_length=200)
+    description: str = Field(default="", max_length=500)
+    body: str = Field(default="", max_length=memory_files.FILE_LIMIT)
+    create: bool = False
+
+
+@app.put("/api/memory/file")
+async def memory_put(body: MemoryFileIn):
+    return await asyncio.to_thread(_memory_call, memory_files.save, body.path, name=body.name or "",
+                                   description=body.description, body=body.body, create=body.create)
+
+
+@app.delete("/api/memory/file")
+async def memory_delete(path: str = Query(max_length=300)):
+    return await asyncio.to_thread(_memory_call, memory_files.apply, {"op": "delete", "path": path})
+
+
+@app.get("/api/memory/history")
+async def memory_history(path: str = Query(max_length=300), version: str = ""):
+    if version:
+        text = await asyncio.to_thread(_memory_call, memory_files.version, path, version)
+        meta, body = memory_files.parse(text)
+        return {"text": text, "name": meta.get("name", ""), "description": meta.get("description", ""), "body": body}
+    return await asyncio.to_thread(_memory_call, memory_files.history, path)
+
+
+@app.post("/api/memory/restore")
+async def memory_restore(body: dict = Body(...)):
+    return await asyncio.to_thread(_memory_call, memory_files.restore, str(body.get("path") or ""), str(body.get("version") or ""))
+
+
+@app.get("/api/memory/private")
+async def memory_private_get():
+    """File privato: lo mostra solo la pagina Memoria (interfaccia locale), mai ai modelli cloud."""
+    return await asyncio.to_thread(_memory_call, memory_private.read)
+
+
+@app.put("/api/memory/private")
+async def memory_private_put(body: dict = Body(...)):
+    text = str(body.get("body") or "")
+    if len(text) > memory_files.FILE_LIMIT:
+        raise HTTPException(400, "Testo troppo lungo.")
+    return await asyncio.to_thread(_memory_call, memory_private.save, text)
+
+
+@app.get("/api/memory/private/history")
+async def memory_private_history(version: str = ""):
+    if version:
+        return await asyncio.to_thread(_memory_call, memory_private.version, version)
+    return await asyncio.to_thread(_memory_call, memory_private.history)
+
+
+@app.post("/api/memory/private/restore")
+async def memory_private_restore(body: dict = Body(...)):
+    return await asyncio.to_thread(_memory_call, memory_private.restore, str(body.get("version") or ""))
+
+
+@app.post("/api/memory/import")
+async def memory_import(file: UploadFile = File(...)):
+    data = await file.read(64 * 1024 * 1024 + 1)
+    if len(data) > 64 * 1024 * 1024:
+        raise HTTPException(413, "Lo zip è troppo grande (massimo 64 MB).")
+    return await asyncio.to_thread(_memory_call, memory_files.import_zip, data)
+
+
+@app.post("/api/memory/open-folder")
+async def memory_open_folder():
+    memory_files.ROOT.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(_memory_call, open_with.open_folder, "explorer", memory_files.ROOT)
+    return {"ok": True}
+
+
+@app.put("/api/memory/folders/{folder}")
+async def memory_link_folder(folder: str, body: dict = Body(...)):
+    """Collega la cartella projects/<folder> a un progetto Lumen (che da allora usa quella memoria)."""
+    await asyncio.to_thread(_memory_call, memory_files.link_project, str(body.get("project_id") or ""), folder)
+    return {"folders": await asyncio.to_thread(memory_files.folders)}
+
+
+@app.get("/api/memory/search")
+async def memory_search(q: str = Query(max_length=4000)):
+    await asyncio.to_thread(memory_files.sync)
+    hits = await asyncio.to_thread(memory_files.search, q, None, limit=30)
+    paths = list(dict.fromkeys(h["path"] for h in hits))
+    return [{"path": p, "semantic": any(h.get("semantic") for h in hits if h["path"] == p)} for p in paths]
 
 
 @app.get("/api/chats/{cid}/memory-sources")
@@ -1868,41 +1980,36 @@ async def chat_memory_sources(cid: str):
     return JSONResponse(details, headers={"Cache-Control": "no-store"})
 
 
-def _memory_project(project_id: str | None) -> str | None:
-    if project_id and (not isinstance(project_id, str)
-                       or not db.row("SELECT id FROM projects WHERE id=?", (project_id,))):
-        raise HTTPException(400, "Progetto del ricordo non trovato.")
-    return project_id or None
+class MemoryJobIn(BaseModel):
+    text: str = Field(min_length=1, max_length=memory_jobs.INPUT_LIMIT)
+    model: str = Field(min_length=1, max_length=300)
+    folder: str = Field(default="", max_length=120)
 
 
-@app.post("/api/memories")
-async def add_memory(body: dict = Body(...)):
-    try:
-        m = memory.add(body.get("content"), _memory_project(body.get("project_id")), pinned=bool(body.get("pinned")))
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from e
-    return {"ok": True, "id": m["id"]}
+@app.get("/api/memory/jobs")
+async def memory_jobs_list():
+    return memory_jobs.recent()
 
 
-@app.put("/api/memories/{mid}")
-async def edit_memory(mid: str, body: dict = Body(...)):
-    current = db.row("SELECT * FROM memories WHERE id=?", (mid,))
-    if current is None:
-        raise HTTPException(404, "Ricordo non trovato.")
-    try:
-        content = memory.clean(body["content"]) if "content" in body else current["content"]
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from e
-    project_id = _memory_project(body["project_id"]) if "project_id" in body else current["project_id"]
-    db.execute("UPDATE memories SET content=?, project_id=?, pinned=? WHERE id=?",
-               (content, project_id, int(bool(body.get("pinned", current["pinned"]))), mid))
-    semantic_index.wake.set()
-    return {"ok": True}
+@app.post("/api/memory/jobs")
+async def memory_jobs_start(body: MemoryJobIn):
+    return _memory_call(memory_jobs.start, body.text, body.model, body.folder)
 
 
-@app.delete("/api/memories/{mid}")
-async def del_memory(mid: str):
-    db.execute("DELETE FROM memories WHERE id=?", (mid,))
+@app.get("/api/memory/jobs/{jid}")
+async def memory_jobs_get(jid: str):
+    return await asyncio.to_thread(_memory_call, memory_jobs.get, jid)
+
+
+@app.post("/api/memory/jobs/{jid}/apply")
+async def memory_jobs_apply(jid: str, body: dict = Body(...)):
+    accepted = [i for i in body.get("accepted") or [] if type(i) is int]
+    return await asyncio.to_thread(_memory_call, memory_jobs.apply, jid, accepted)
+
+
+@app.delete("/api/memory/jobs/{jid}")
+async def memory_jobs_discard(jid: str):
+    await memory_jobs.discard(jid)
     return {"ok": True}
 
 

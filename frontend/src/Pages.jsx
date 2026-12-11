@@ -14,7 +14,7 @@ import BrowserSettings from './BrowserSettings'
 import EndpointSettings from './EndpointSettings'
 import SearchSettings from './SearchSettings'
 import OfficeSettings from './OfficeSettings'
-import { localValue } from './localModels'
+import { isChatModel, localValue } from './localModels'
 import { originalDocumentUrl } from './chatSources'
 import KnowledgeSearch from './KnowledgeSearch'
 import { notificationsEnabled, notificationsSupported, setNotificationsEnabled } from './notifications'
@@ -451,7 +451,7 @@ export function ToolsPage() {
 
 /* ------------------------------------------------------------------ impostazioni */
 export function SettingsPage() {
-  const { providers, setProviders, toast, theme, setTheme } = useApp()
+  const { providers, setProviders, toast } = useApp()
   const [s, setS] = useState(null)
   const [copied, setCopied] = useState('')
   const [pendingCodex, setPendingCodex] = useState(null)
@@ -529,11 +529,41 @@ export function SettingsPage() {
             options={[{ value: '0.6', label: '60%' }, { value: '0.75', label: '75%' }, { value: '0.85', label: '85%' }]} /></Field>
         <Field label="Passaggi massimi con i tool per risposta">
           <input className="input" type="number" style={{ width: 120 }} defaultValue={s.chat.max_tool_rounds} onBlur={(e) => save({ chat: { max_tool_rounds: Number(e.target.value) } })} /></Field>
-        <Field label="Tema"><Seg value={theme} onChange={setTheme} options={[{ value: 'dark', label: 'Scuro' }, { value: 'light', label: 'Chiaro' }]} /></Field>
+        <TitleSetting chat={s.chat} save={save} />
         <NotificationSetting />
       </div>
     </div></div>
   )
+}
+
+/** Titolo automatico delle chat: interruttore e modello per le chat cloud o API. */
+function TitleSetting({ chat, save }) {
+  const { models, endpoints } = useApp()
+  const on = chat.auto_title !== false
+  const value = chat.title_model || ''
+  const local = models.filter(isChatModel).sort((a, b) => (a.size || 0) - (b.size || 0))
+  const smallest = local.find((m) => m.size > 0 && m.size <= 6 * 1024 ** 3)
+  const remote = endpoints.flatMap((e) => e.models.map((m) => ({ value: `api:${e.id}:${m}`, label: `${e.name} · ${m}` })))
+  const known = !value || local.some((m) => m.id === value) || remote.some((r) => r.value === value)
+  return <>
+    <div className="row" style={{ gap: 12 }}>
+      <div className="grow"><div style={{ fontWeight: 500 }}>Titolo automatico delle chat</div>
+        <div className="tiny muted">Con un modello locale lo scrive lui dopo la prima risposta; con cloud o API lo scrive il modello qui sotto, mentre l'altro lavora.</div></div>
+      <Switch on={on} onChange={(v) => save({ chat: { auto_title: v } })} />
+    </div>
+    {on && <Field label="Modello per i titoli (chat cloud e API)"
+      hint="Un modello piccolo gira sulla CPU accanto all'altro, si carica in pochi secondi e si spegne da solo dopo due minuti.">
+      <select className="select" value={value} onChange={(e) => save({ chat: { title_model: e.target.value } })}>
+        <option value="">{smallest ? `Automatico · ${smallest.name} (${fmtBytes(smallest.size)})` : 'Automatico · nessun modello piccolo installato'}</option>
+        {local.length > 0 && <optgroup label="Modelli locali (CPU)">
+          {local.map((m) => <option key={m.id} value={m.id}>{m.name} · {fmtBytes(m.size)}</option>)}
+        </optgroup>}
+        {remote.length > 0 && <optgroup label="Connessioni API">
+          {remote.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
+        </optgroup>}
+        {!known && <option value={value}>{value} (non trovato)</option>}
+      </select></Field>}
+  </>
 }
 
 function NotificationSetting() {

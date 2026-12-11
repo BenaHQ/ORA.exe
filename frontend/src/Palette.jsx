@@ -61,6 +61,7 @@ export default function Palette() {
     const actions = [
       { key: 'new', icon: SquarePen, label: 'Nuova chat', run: () => nav('/') },
       { key: 'settings', icon: Settings, label: 'Impostazioni', run: () => nav('/settings') },
+      { key: 'appearance', icon: Settings, label: 'Aspetto: testo, scala e contrasto', run: () => nav('/appearance') },
       ...NAV.map((n) => ({ key: `nav-${n.page}`, icon: n.icon, label: n.label, run: () => nav(`/${n.page}`) })),
     ].filter((a) => match(nq, a.label))
     const titleHits = chats.filter((c) => match(nq, c.title))

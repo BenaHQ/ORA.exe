@@ -44,12 +44,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "open_files": True,          # apri gli allegati nel pannello accanto alla chat
         "engine": "native",          # native: vista WebView2 della shell desktop; legacy: Playwright (ripiego)
         "save_searches": False,      # salvare i termini delle ricerche nella cronologia di Lumen
+        "home_page": "https://duckduckgo.com/",  # pagina aperta dalle nuove schede ("" = scheda vuota)
     },
     "search": {"provider": "ddgs", "max_results": 6, "region": "it-it", "brave_key_env": "BRAVE_SEARCH_API_KEY"},
     "chat": {
         "system_prompt": "",
         "compaction_threshold": 0.75,
         "max_tool_rounds": 12,
+        "auto_title": True,   # il titolo della chat lo scrive un modello
+        "title_model": "",    # per chat cloud/API: id di un GGUF locale, "api:<endpoint>:<modello>" o "" (il più piccolo installato)
     },
     "theme": "dark",
     # Stile aziendale dei documenti Office creati dal modello (vuoto = stile predefinito di Lumen).

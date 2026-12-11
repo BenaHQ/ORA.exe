@@ -707,10 +707,7 @@ function SourcesView({ chatId, sources, research, filtered, onShowAll, onDocumen
       .catch(() => { if (active) setRecall({}) })
     return () => { active = false }
   }, [chatId, memories])
-  const openMemory = (detail) => {
-    const scope = detail.project_id ? `/${encodeURIComponent(detail.project_id)}` : ''
-    nav(`/memory${scope}?ricordo=${encodeURIComponent(detail.id)}`)
-  }
+  const openMemory = (detail) => nav(`/memory?file=${encodeURIComponent(detail.path)}`)
   const showResearch = research.length > 0 && (view === 'research' || !sources.length)
   if (!sources.length && !research.length) return <div className="act-empty"><BookOpen size={25} /><div>Nessuna fonte raccolta.</div></div>
   return (
@@ -732,15 +729,15 @@ function SourcesView({ chatId, sources, research, filtered, onShowAll, onDocumen
           const detail = recall?.[item.ref]
           return <div className="act-source" key={item.ref}>
             <div className="row tiny muted"><MemoryStick size={13} /> <span className="grow">
-              {item.via === 'search' ? 'Ricordo trovato dallo strumento' : 'Ricordo passato al modello'}
+              {item.via === 'search' ? 'Letto dal modello' : 'Passato al modello'} · {item.path || 'memoria'}
             </span>
-              {detail?.id && <span className="badge outline">{detail.project_name || (detail.project_id ? 'Progetto' : 'Globale')}</span>}
+              {detail?.folder && <span className="badge outline">{detail.folder}</span>}
             </div>
-            <div className="small act-source-preview" style={{ marginTop: 6 }}>
-              {detail?.status === 'available' ? detail.snippet : detail?.status === 'updated' ? 'Ricordo modificato.'
-                : recall ? 'Ricordo non disponibile in questa chat.' : 'Caricamento…'}
+            <div className="small act-source-preview" style={{ marginTop: 6, whiteSpace: 'pre-wrap' }}>
+              {detail?.status === 'available' ? detail.snippet : detail?.status === 'updated' ? 'Il file è stato modificato da allora.'
+                : recall ? 'Il file non esiste più.' : 'Caricamento…'}
             </div>
-            {detail?.id && <button className="btn sm ghost" onClick={() => openMemory(detail)} style={{ marginTop: 4 }}>
+            {detail?.path && detail.status !== 'unavailable' && <button className="btn sm ghost" onClick={() => openMemory(detail)} style={{ marginTop: 4 }}>
               Apri in Memoria
             </button>}
           </div>

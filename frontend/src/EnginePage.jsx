@@ -5,7 +5,7 @@ import {
 } from 'lucide-react'
 import { useApp } from './store'
 import { api, fmtBytes } from './api'
-import { Modal, Seg, Slider, Switch, ProviderIcon, Popover } from './ui'
+import { Modal, Seg, Slider, Switch, ProviderIcon, Popover, ResizeHandle, useStoredSize } from './ui'
 import { chooseLocalModel, isChatModel } from './localModels'
 import { unloadModel } from './ModelPicker'
 import StrataPlanDialog from './StrataPlanDialog'
@@ -363,6 +363,7 @@ function Bench({ modelId, canRun }) {
 export default function EnginePage({ modelId }) {
   const app = useApp()
   const { models, strataModels, strataModelsError, refreshStrataModels, extensaModels, refreshExtensaModels, engine, setEngine, toast, nav } = app
+  const [modelsWidth, setModelsWidth] = useStoredSize('lumen-engine-models-w')
   const [engines, setEngines] = useState([])
   const [selectedEngine, setEid] = useState(() => (engine.engine && engine.model_id === modelId ? engine.engine : 'llamacpp'))
   const [profile, setProfile] = useState(null)
@@ -472,7 +473,10 @@ export default function EnginePage({ modelId }) {
   const highlighted = preview.split(/(\s+)/).map((p, i) => (/^-{1,2}[a-z]/i.test(p) ? <span key={i} className="flag">{p}</span> : p))
 
   return (
-    <div className="engine-layout">
+    <div className="engine-layout" style={modelsWidth ? { '--em-w': `${modelsWidth}px` } : undefined}>
+      <ResizeHandle edge="right" label="Ridimensiona l’elenco dei modelli" min={200} max={560}
+        getSize={() => document.querySelector('.engine-models')?.getBoundingClientRect().width || 300}
+        onResize={setModelsWidth} onReset={() => setModelsWidth(null)} />
       <div className="engine-models">
         {modelGroups.map(({ label, items }) => <section key={label}>
           <div className="sb-label" style={{ padding: '10px 6px' }}>{label}</div>

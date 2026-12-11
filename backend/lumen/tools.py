@@ -14,7 +14,8 @@ from pathlib import Path
 from threading import Event
 from typing import Any, Awaitable, Callable
 
-from . import attachment_context, audio_transcription, browser_policy, calendar_invite, clarifications, db, folder_access, image_generation, media_clips, memory, office, pdf_tools, rag, sheet_compare, skills, web_tools, workspace
+from . import memory_guide as memory_rules
+from . import attachment_context, audio_transcription, browser_policy, calendar_invite, clarifications, db, folder_access, image_generation, media_clips, memory_files, memory_private, office, pdf_tools, rag, sheet_compare, skills, web_tools, workspace
 from .browser import browser
 from .config import DATA_DIR, load_settings
 from .engines import CREATE_NO_WINDOW
@@ -98,6 +99,8 @@ class Ctx:
         self.folder_policy = folder_access.for_project(project)
         self.mcp_bindings: dict[str, Server] | None = None
         self.allow_private_web = False
+        # Il file privato della memoria: solo per i modelli locali (chat._turn_model).
+        self.private_memory = False
         # Bersaglio del browser fissato alla richiesta (chat._turn_model): l'azione decade se non vale più.
         self.browser_target: dict | None = None
         self.root = workspace_root(chat_id, project)
@@ -162,22 +165,66 @@ async def knowledge_search(ctx: Ctx, query: str) -> str | Evidence:
     return Evidence("\n\n---\n\n".join(blocks), sources)
 
 
-async def memory_save(ctx: Ctx, content: str, scope: str = "") -> str:
-    project_id = (ctx.project or {}).get("id")
-    if scope not in ("", "project", "global") or (scope == "project" and not project_id):
-        raise ValueError("Scegli un ambito disponibile: progetto o globale.")
-    if scope == "global":
-        project_id = None
-    memory.add(content, project_id, source="assistant", chat_id=ctx.chat_id)
-    return "Salvato nella memoria del progetto." if project_id else "Salvato nella memoria globale."
+async def memory_read(ctx: Ctx, path: str = "") -> str | Evidence:
+    text, sources = await asyncio.to_thread(memory_files.read_text, path)
+    return Evidence(text, sources) if sources else text
 
 
 async def memory_search(ctx: Ctx, query: str) -> str | Evidence:
-    matches = await asyncio.to_thread(memory.search, query, (ctx.project or {}).get("id"))
-    if not matches:
-        return "Nessun ricordo pertinente."
-    return Evidence("\n".join(f"- {m['content']}" for m in matches),
-                    [{**memory.source(m, len(m["content"])), "via": "search"} for m in matches])
+    text, sources = await asyncio.to_thread(memory_files.search_text, query)
+    return Evidence(text, sources) if sources else text
+
+
+async def memory_guide(ctx: Ctx) -> str:
+    return await asyncio.to_thread(memory_rules.text)
+
+
+async def _memory_change(change: dict) -> str:
+    out = await asyncio.to_thread(memory_files.apply, change)
+    if not out["changed"]:
+        return f"Nessuna modifica: {out['path']} era già così."
+    verb = {"write": "Salvato", "append": "Aggiornato", "replace": "Aggiornato", "delete": "Eliminato"}[change["op"]]
+    return f"{verb} il file di memoria {out['path']}."
+
+
+async def memory_write(ctx: Ctx, path: str, content: str, description: str = "", name: str = "") -> str:
+    return await _memory_change({"op": "write", "path": path, "text": content, "description": description, "name": name})
+
+
+async def memory_append(ctx: Ctx, path: str, text: str, after: str = "") -> str:
+    return await _memory_change({"op": "append", "path": path, "text": text, "after": after})
+
+
+async def memory_replace(ctx: Ctx, path: str, old: str, new: str = "") -> str:
+    return await _memory_change({"op": "replace", "path": path, "old": old, "new": new})
+
+
+async def memory_delete(ctx: Ctx, path: str) -> str:
+    return await _memory_change({"op": "delete", "path": path})
+
+
+def _private_allowed(ctx: Ctx) -> None:
+    if not ctx.private_memory:
+        raise PermissionError("Il file privato della memoria è disponibile solo ai modelli locali.")
+
+
+async def private_read(ctx: Ctx) -> str:
+    _private_allowed(ctx)
+    return await asyncio.to_thread(memory_private.read_text)
+
+
+async def _private_change(ctx: Ctx, change: dict) -> str:
+    _private_allowed(ctx)
+    out = await asyncio.to_thread(memory_private.apply, change)
+    return "File privato aggiornato." if out["changed"] else "Nessuna modifica: il file privato era già così."
+
+
+async def private_append(ctx: Ctx, text: str, after: str = "") -> str:
+    return await _private_change(ctx, {"op": "append", "text": text, "after": after})
+
+
+async def private_replace(ctx: Ctx, old: str, new: str = "") -> str:
+    return await _private_change(ctx, {"op": "replace", "old": old, "new": new})
 
 
 async def load_skill(ctx: Ctx, name: str) -> str:
@@ -913,13 +960,44 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
     Tool("knowledge_search", "knowledge", "read",
          "Cerca nei documenti caricati dall'utente. Riporta i collegamenti di citazione esatti degli estratti che usi.",
          obj({"query": S}, ["query"]), knowledge_search, "Ricerca documenti"),
-    Tool("memory_save", "memory", "write",
-         "Salva un fatto duraturo. In un progetto il ricordo resta nel progetto per impostazione predefinita. "
-         "Scegli global solo se l'utente vuole condividerlo tra i progetti.",
-         obj({"content": S, "scope": {"type": "string", "enum": ["project", "global"]}}, ["content"]),
-         memory_save, "Salva in memoria"),
-    Tool("memory_search", "memory", "read", "Cerca nei ricordi salvati.",
+    Tool("memory_read", "memory", "read",
+         "Legge un file della memoria dell'utente (percorso .md dall'indice) oppure, con una cartella o un percorso "
+         "vuoto, ne elenca i file con le descrizioni.",
+         obj({"path": S}), memory_read, "Leggi memoria"),
+    Tool("memory_guide", "memory", "read",
+         "Regole della memoria (skill «memoria»): cosa salvare, in quale file e come scriverlo. "
+         "Chiamalo prima di modificare la memoria.",
+         obj({}), memory_guide, "Regole della memoria"),
+    Tool("memory_search", "memory", "read", "Cerca nella memoria dell'utente; restituisce gli estratti con il percorso del file.",
          obj({"query": S}, ["query"]), memory_search, "Cerca in memoria"),
+    Tool("memory_write", "memory", "write",
+         "Crea o riscrive per intero un file della memoria (.md): un file per argomento, con description di una riga. "
+         "Usalo solo quando l'utente chiede esplicitamente di ricordare o modificare qualcosa.",
+         obj({"path": S, "content": S, "description": S, "name": S}, ["path", "content"]),
+         memory_write, "Scrivi in memoria"),
+    Tool("memory_append", "memory", "write",
+         "Aggiunge testo in fondo a un file della memoria, o subito dopo il testo `after`. "
+         "Solo su richiesta esplicita dell'utente.",
+         obj({"path": S, "text": S, "after": S}, ["path", "text"]), memory_append, "Aggiungi alla memoria"),
+    Tool("memory_replace", "memory", "write",
+         "Sostituisce in un file della memoria il testo `old` (deve comparire una sola volta) con `new`; new vuoto lo cancella. "
+         "Solo su richiesta esplicita dell'utente.",
+         obj({"path": S, "old": S, "new": S}, ["path", "old"]), memory_replace, "Modifica memoria"),
+    Tool("memory_delete", "memory", "delete",
+         "Elimina un file della memoria (resta nella cronologia). Solo su richiesta esplicita dell'utente.",
+         obj({"path": S}, ["path"]), memory_delete, "Elimina dalla memoria"),
+    Tool("private_read", "memory", "read",
+         "Legge il file privato della memoria (credenziali e dati riservati dell'utente). Solo per i modelli locali; "
+         "usalo quando la richiesta ne ha bisogno.",
+         obj({}), private_read, "Leggi file privato"),
+    Tool("private_append", "memory", "write",
+         "Aggiunge testo al file privato della memoria, in fondo o dopo il testo `after`. Solo su richiesta esplicita; "
+         "l'utente approva ogni modifica. Mai carte di pagamento, CVV o PIN.",
+         obj({"text": S, "after": S}, ["text"]), private_append, "Aggiungi al file privato"),
+    Tool("private_replace", "memory", "write",
+         "Sostituisce nel file privato il testo `old` (una sola occorrenza) con `new`; new vuoto lo cancella. "
+         "Solo su richiesta esplicita; l'utente approva ogni modifica.",
+         obj({"old": S, "new": S}, ["old"]), private_replace, "Modifica file privato"),
     Tool("load_skill", "skills", "read", "Carica le istruzioni complete di una skill.",
          obj({"name": S}, ["name"]), load_skill, "Carica skill"),
     Tool("read_skill_file", "skills", "read", "Legge una risorsa testuale della skill usando il suo percorso relativo.",
@@ -1141,7 +1219,7 @@ TOOLS: dict[str, Tool] = {t.name: t for t in [
 # ---------------------------------------------------------------- autorizzazioni
 PERMISSION_MODES = ("ask", "smart", "auto", "full")
 PLANNING_TOOLS = frozenset({
-    "list_files", "read_file", "web_search", "fetch_url", "knowledge_search", "memory_search",
+    "list_files", "read_file", "web_search", "fetch_url", "knowledge_search", "memory_read", "memory_search", "memory_guide", "private_read",
     "load_skill", "read_skill_file", "update_plan", "ask_user",
 })
 
@@ -1171,7 +1249,8 @@ def decision(name: str, mode: str | None = None) -> str:
 
 
 def single_approval(name: str) -> bool:
-    return name == "delete_file" or name.startswith("mcp__")
+    # Le modifiche al file privato chiedono sempre il consenso, in ogni modalità e senza «consenti sempre».
+    return name in ("delete_file", "private_append", "private_replace") or name.startswith("mcp__")
 
 
 def available_specs(enabled_groups: list[str], mode: str | None = None, *, project: dict | None = None,

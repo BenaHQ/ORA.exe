@@ -15,8 +15,8 @@ from typing import Any, AsyncIterator
 import httpx
 from pydantic import ValidationError
 
-from . import api_endpoints, attachment_context, audio_transcription, clarifications, cli_providers, db, folder_access, guard, image_generation, memory, rag, skills, tools, turn_journal, web_tools, workspace
-from . import browser_policy, project_instructions, semantic_index
+from . import api_endpoints, attachment_context, audio_transcription, clarifications, cli_providers, db, folder_access, guard, image_generation, memory, memory_private, rag, skills, tools, turn_journal, web_tools, workspace
+from . import browser_policy, chat_titles, project_instructions, semantic_index
 from .browser import browser as browser_engine
 from .config import load_settings, save_settings
 from .conversation_context import (CLI_HANDOFF_CHARS, SUMMARY_HISTORY_RULE, SUMMARY_INSTRUCTIONS, TOOL_HISTORY_RULE,
@@ -263,7 +263,8 @@ def system_prompt(chat: dict, project: dict | None, opts: dict, *, include_time:
         if project_guidance:
             parts.append(project_guidance)
     if memory.enabled(opts):
-        recall = memory_context if memory_context is not None else memory.prompt("", (project or {}).get("id")).text
+        recall = memory_context if memory_context is not None else memory.prompt(
+            "", (project or {}).get("id"), reading="tools" if "memory_read" in tool_names else None).text
         if recall:
             parts.append(recall)
     if "load_skill" in tool_names:
@@ -311,10 +312,12 @@ def system_prompt(chat: dict, project: dict | None, opts: dict, *, include_time:
     return "\n\n".join(parts)
 
 
-def history(chat_id: str, *, native_scope: str | None = None) -> list[dict]:
+def history(chat_id: str, *, native_scope: str | None = None, private: bool = False) -> list[dict]:
+    """Cronologia per un modello. Senza `private` (modelli non locali, riassunti) il file privato resta oscurato."""
     columns = MESSAGE_COLUMNS + (", provider_data" if native_scope else "")
-    return [message_out(m, native_scope) for m in db.rows(
+    msgs = [message_out(m, native_scope) for m in db.rows(
         f"SELECT {columns} FROM messages WHERE chat_id=? AND active=1 AND compacted=0 ORDER BY created, rowid", (chat_id,))]
+    return msgs if private else memory_private.redact(msgs)
 
 
 def build_extras(content: str, attachments: list[dict], root, *, project: dict | None = None,
@@ -702,6 +705,7 @@ async def run_turn(chat_id: str, content: str, images: list[str], opts: dict,
         chat = db.row("SELECT * FROM chats WHERE id=?", (chat_id,))
         project = db.row("SELECT * FROM projects WHERE id=?", (chat["project_id"],)) if chat["project_id"] else None
         model = opts.get("model") or "local"
+        auto_title: tuple[str, str] | None = None
         check_planning_model(model, opts)
         remote_worker = db.row("SELECT 1 FROM remote_worker_jobs WHERE id=?", (chat_id,)) is not None
         if model.startswith("cli:") and remote_worker:
@@ -764,6 +768,11 @@ async def run_turn(chat_id: str, content: str, images: list[str], opts: dict,
                 title = " ".join(content.split())[:60] or (shown[0]["name"] if shown else "Immagine")
                 db.execute("UPDATE chats SET title=? WHERE id=?", (title, chat_id))
                 yield {"type": "title", "title": title}
+                if content.strip() and chat_titles.settings()["auto_title"]:
+                    if is_local:
+                        auto_title = (title, content)  # lo scrive il modello locale dopo la risposta
+                    else:
+                        chat_titles.start_parallel(chat_id, title, content, api_model)
         if is_local:
             if selection and (not manager.matches(selection) or manager.state["status"] == "starting"):
                 yield {"type": "status", "text": "In attesa del modello locale selezionato…"}
@@ -804,6 +813,13 @@ async def run_turn(chat_id: str, content: str, images: list[str], opts: dict,
                     yield ev
         except Exception as e:  # noqa: BLE001
             yield {"type": "error", "text": str(e)}
+        if auto_title and not run.cancel.is_set():
+            try:
+                named = await chat_titles.from_engine(auto_title[1], chat_titles.last_reply(chat_id))
+                if chat_titles.apply(chat_id, auto_title[0], named):
+                    yield {"type": "title", "title": named}
+            except Exception as e:  # noqa: BLE001
+                chat_titles.log.info("Titolo automatico non riuscito: %s", e)
         if before is not None:
             try:
                 after = await asyncio.to_thread(workspace.snapshot, root, accept=accept)
@@ -898,12 +914,19 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
     specs = tools.available_specs(groups, mode, project=project, invoked_skill=invoked, planning=ctx.planning)
     if db.row("SELECT 1 FROM remote_worker_jobs WHERE id=?", (chat_id,)):
         specs = [spec for spec in specs if tools.risk_of(spec["function"]["name"]) != "exec"]
+    if not memory_private.trusted(api_model):
+        specs = [spec for spec in specs if spec["function"]["name"] not in memory_private.TOOLS]
     available = {s["function"]["name"] for s in specs}
+    ctx.private_memory = "private_read" in available
     ctx.mcp_bindings = tools.mcp_manager.bindings(available)
     settings = load_settings()
     max_rounds = int(settings["chat"].get("max_tool_rounds", 12))
     request = last_user_request(chat_id)
-    recalled = (await recall_memory(memory.prompt, request, (project or {}).get("id"), run)
+    memory_scale = min(1.0, max(0.3, (n_ctx or 8192) / 32768))
+    reading = "tools" if "memory_read" in available else None
+    recalled = (await recall_memory(lambda query, pid: memory.prompt(query, pid, reading=reading, scale=memory_scale,
+                                                                     private=ctx.private_memory),
+                                    request, (project or {}).get("id"), run)
                 if memory.enabled(opts) else Evidence("", []))
     if recalled is None or run.cancel.is_set():
         return
@@ -916,7 +939,7 @@ async def _turn_model(chat: dict, project: dict | None, opts: dict, run: Run,
         sys = system_prompt(chat, project, opts, tool_names=available, memory_context=recalled.text,
                             project_guidance=run.project_guidance)
         summary = chat.get("summary")
-        transcript_messages = history(chat_id, native_scope=native_scope)
+        transcript_messages = history(chat_id, native_scope=native_scope, private=ctx.private_memory)
         if approved_id := latest_meta.get("plan_message_id"):
             transcript_messages = [m for m in transcript_messages if m["id"] != approved_id]
         converted = []
@@ -1276,6 +1299,7 @@ async def _turn_cli(chat: dict, project: dict | None, model: str, opts: dict,
         raise ValueError("Manca un messaggio utente da inviare.")
     current = msgs[-1]
     stable_memory, turn_memory, memory_revision = Evidence("", []), Evidence("", []), "memory-off"
+    memory_mode = ("read" if opts.get("planning") is True else "write") if memory.enabled(opts) else None
     if memory.enabled(opts):
         recalled = await recall_memory(memory.cli_context, current["content"], (project or {}).get("id"), run)
         if recalled is None:
@@ -1283,7 +1307,7 @@ async def _turn_cli(chat: dict, project: dict | None, model: str, opts: dict,
         stable_memory, turn_memory, memory_revision = recalled
     sys = system_prompt(chat, project, opts, include_time=False, memory_context=stable_memory.text,
                         project_guidance=run.project_guidance)
-    signature_parts = [sub_model, effort, permission, str(cwd.resolve()), sys, chat.get("summary"), memory_revision]
+    signature_parts = [sub_model, effort, permission, str(cwd.resolve()), sys, chat.get("summary"), memory_revision, memory_mode]
     if interactive:
         signature_parts.append("app-server")
     signature = hashlib.sha256(json.dumps(signature_parts, ensure_ascii=False).encode()).hexdigest()
@@ -1351,9 +1375,10 @@ async def _turn_cli(chat: dict, project: dict | None, model: str, opts: dict,
     session_id, completed, failed = session, False, False
     t0 = time.time()
     if interactive:
-        events = cli_providers.stream_interactive_codex(prompt, sub_model, session, cwd, effort, fallback_prompt, run.cancel)
+        events = cli_providers.stream_interactive_codex(prompt, sub_model, session, cwd, effort, fallback_prompt, run.cancel,
+                                                        memory_mode)
     else:
-        events = cli_providers.stream(pid, prompt, sub_model, session, cwd, effort, permission)
+        events = cli_providers.stream(pid, prompt, sub_model, session, cwd, effort, permission, memory_mode)
     if session:
         # La sessione potrebbe avanzare anche se il client si disconnette durante il turno.
         fresh = db.jloads((db.row("SELECT meta FROM chats WHERE id=?", (chat["id"],)) or {}).get("meta"), {})

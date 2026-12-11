@@ -3,7 +3,7 @@ import {
   BookOpen, CalendarClock, CalendarDays, Check, SquareTerminal, ChevronDown, ChevronRight, CircleAlert, Copy, FileCode, GitBranch, Globe, LoaderCircle,
   MemoryStick, Minimize2, Monitor, PanelRight, Pencil, Plug, RefreshCw, Server, Shield, Sparkles, Wrench, X,
   Lightbulb, Code, Search, FileText, History, Image as ImageIcon, Link2, ListChecks, Trash2,
-  SquarePen, SearchCheck, FolderOpen, Download, AppWindow, Sheet, Presentation, FileDown, Mail, MoreHorizontal,
+  SquarePen, SearchCheck, FolderOpen, Download, AppWindow, Sheet, Presentation, FileDown, Mail, MoreHorizontal, ScrollText,
 } from 'lucide-react'
 import { useApp } from './store'
 import { api, submitChatTurn } from './api'
@@ -16,8 +16,8 @@ import { GuardBadge } from './GuardPanel'
 import Approval from './ToolApproval'
 import RemoteJobsDialog from './RemoteJobsDialog'
 import Markdown from './Markdown'
-import ModelPicker, { EnginePill, loadModel } from './ModelPicker'
-import { Slider, Switch, LogoMark, Modal, ProviderIcon, Popover } from './ui'
+import ModelPicker, { loadModel } from './ModelPicker'
+import { Slider, Switch, LogoMark, Modal, ProviderIcon, Popover, ResizeHandle, useStoredSize } from './ui'
 import { apiSelection } from './endpoints'
 import useChatTurns from './useChatTurns'
 import { archiveAssetUrl, indexChatSources } from './chatSources'
@@ -32,13 +32,12 @@ import BrowserPanel from './BrowserPanel'
 import { inShell, queueAgentOpen } from './NativeBrowser'
 import { listen } from '@tauri-apps/api/event'
 import { OFFICE_FILE } from './OfficePreview'
-import TaskGallery from './TaskGallery'
 import { contextInput, formatContextNumber, savedContext } from './contextUsage'
 import QuestionCard, { QuestionReceipt } from './QuestionCard'
 import { engineLabel, engineListLoaded, findLocalModel, isChatModel, localSelection, localValue } from './localModels'
 
 const TOOL_ICONS = {
-  web_search: Search, fetch_url: Globe, knowledge_search: BookOpen, memory_save: MemoryStick, memory_search: MemoryStick,
+  web_search: Search, fetch_url: Globe, knowledge_search: BookOpen, memory_read: MemoryStick, memory_search: MemoryStick, memory_write: MemoryStick, memory_append: MemoryStick, memory_replace: MemoryStick, memory_delete: MemoryStick,
   load_skill: Sparkles, list_files: FileCode, read_file: FileCode, write_file: Pencil, run_python: Code,
   browser_open: Monitor, browser_snapshot: Monitor, browser_click: Monitor, browser_type: Monitor, browser_scroll: Monitor,
   delete_file: Trash2,
@@ -386,9 +385,9 @@ function SettingsPanel({ onClose, context, chatId, onContext }) {
         <button className="btn sm ghost" style={{ marginTop: 4 }} onClick={() => setOptions({ sampling: { temperature: 0.7, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1, presence_penalty: 0, max_tokens: 0 } })}>Ripristina default</button>
       </div>}
       <div className="sp-section">
-        <h5>Prompt di sistema</h5>
-        <textarea className="textarea" rows={6} value={options.system_prompt || ''} placeholder="Istruzioni aggiuntive per tutte le chat…"
-          onChange={(e) => setOptions({ system_prompt: e.target.value })} />
+        <h5>Istruzioni</h5>
+        <div className="tiny muted">Le istruzioni globali e di progetto si scrivono in Conoscenza › Memoria.</div>
+        <button className="btn sm" style={{ marginTop: 6 }} onClick={() => nav('/memory')}><ScrollText size={13} /> Apri le istruzioni</button>
       </div>
       <div className="sp-section">
         <label className="row">
@@ -405,15 +404,30 @@ function SettingsPanel({ onClose, context, chatId, onContext }) {
   )
 }
 
+/** Contenitore dei pannelli a destra della chat: si allarga o si stringe trascinandone il bordo sinistro. */
+function PanelSlot({ id, children }) {
+  const [width, setWidth] = useStoredSize(`lumen-panel-w:${id}`)
+  const ref = useRef(null)
+  return (
+    <div ref={ref} className="panel-slot" style={width ? { width } : undefined} data-sized={width ? '' : undefined}>
+      <ResizeHandle edge="left" label="Ridimensiona il pannello" min={280}
+        max={() => Math.max(320, (ref.current?.parentElement?.getBoundingClientRect().width || window.innerWidth) - 380)}
+        getSize={() => ref.current?.getBoundingClientRect().width || 400}
+        onResize={setWidth} onReset={() => setWidth(null)} />
+      {children}
+    </div>
+  )
+}
+
 /* ------------------------------------------------------------------ pagina */
 function ChatMoreMenu({ onRemote, onVersions, onExport }) {
   const [open, setOpen] = useState(false)
   const run = (fn) => () => { setOpen(false); fn() }
   return (
     <div style={{ position: 'relative' }}>
-      <button className={`pb-btn ${open ? 'on' : ''}`} title="Altre azioni" aria-label="Altre azioni della chat" aria-haspopup="menu"
+      <button className={`icon-btn sm chat-more-btn ${open ? 'on' : ''}`} data-tip="Altre azioni" aria-label="Altre azioni della chat" aria-haspopup="menu"
         aria-expanded={open} onClick={() => setOpen(!open)}><MoreHorizontal size={15} /></button>
-      <Popover open={open} onClose={() => setOpen(false)} style={{ top: 38, right: 0, width: 240, padding: 6 }}>
+      <Popover open={open} onClose={() => setOpen(false)} style={{ top: 32, left: 0, width: 240, padding: 6 }}>
         <button className="menu-item" onClick={run(onVersions)}><History size={15} /> Versioni della chat</button>
         <button className="menu-item" onClick={run(onExport)}><Download size={15} /> Esporta chat</button>
         <button className="menu-item" onClick={run(onRemote)}><Server size={15} /> Attività remote</button>
@@ -728,8 +742,9 @@ export default function ChatPage({ chatId, projectId, jump }) {
               <span className="project-swatch" style={{ background: project.color }} />{project.name}</button>}
             {project && <span className="faint" aria-hidden="true">/</span>}
             <h1 className="ellipsis">{chat?.title || 'Nuova chat'}</h1>
+            {chat && <ChatMoreMenu onRemote={() => setRemotePrompt('')} onVersions={() => setVersionsOpen(true)}
+              onExport={() => setExportOpen(true)} />}
           </div>
-          <EnginePill />
           <div className="spacer" />
           {chat && <OpenInMenu chatId={chatId} compact />}
           <div className="panel-bar" role="toolbar" aria-label="Pannelli della chat">
@@ -745,14 +760,9 @@ export default function ChatPage({ chatId, projectId, jump }) {
               onClick={() => setPanel(panel === 'browser' ? null : 'browser')}><Monitor size={15} /></button>
             <button className={`pb-btn ${panel === 'settings' ? 'on' : ''}`} title="Impostazioni chat" aria-label="Impostazioni chat"
               onClick={() => setPanel(panel === 'settings' ? null : 'settings')}><PanelRight size={15} /></button>
-            {chat && <ChatMoreMenu onRemote={() => setRemotePrompt('')} onVersions={() => setVersionsOpen(true)}
-              onExport={() => setExportOpen(true)} />}
           </div>
         </div>
         {restricted && <div className="branch-origin row tiny muted"><Shield size={14} /> Permessi cartella attivi</div>}
-        {options.planning === true && <div className="branch-origin row tiny muted">
-          <ListChecks size={14} /> Modalità Piano · Strumenti di consultazione
-        </div>}
         {chat?.meta?.scheduled_task && <div className="branch-origin row tiny muted">
           <CalendarClock size={14} />
           <button className="btn sm ghost ellipsis" onClick={() => nav('/schedules')} title="Apri le attività pianificate">
@@ -799,10 +809,6 @@ export default function ChatPage({ chatId, projectId, jump }) {
                   </div>
                 </div>
               )}
-              <TaskGallery onPick={(s) => {
-                if (s.tools.length) setOptions((o) => ({ ...o, tools: [...new Set([...(o.tools || []), ...s.tools])] }))
-                setEditText(s.text)
-              }} />
             </div>
           ) : (
             <div className="thread-inner">
@@ -832,26 +838,25 @@ export default function ChatPage({ chatId, projectId, jump }) {
         <div className="composer-wrap">
           <Composer modelPicker={<ModelPicker restricted={restricted} placement="composer" />} onSend={send} onStop={stop} streaming={streaming} blocked={loading || revising || revisionSubmitting}
             onQueue={queue.items.length ? () => setQueueOpen(true) : undefined}
-            onContext={chat ? () => setContextOpen(true) : undefined}
+            onContext={chat ? (rect) => setContextOpen((o) => o ? false : rect || true) : undefined}
             placeholder={live?.input ? 'Il turno aspetta la risposta nella scheda della domanda…'
               : revising ? 'Scrivi un messaggio da inviare dopo la risposta…' : undefined}
             autoFocus={!jump} initial={editText} chatId={chatId} projectId={chat?.project_id || projectId} context={context} queued={queue.count} commands={commands} />
-          <div className="composer-hint">Invio per inviare · Maiusc+Invio a capo · @ per citare un file · / per comandi e skill · trascina qualsiasi file</div>
         </div>
         {terminalOpen && chat && <TerminalPanel chatId={chatId} onClose={() => setTerminalOpen(false)} />}
       </div>
-      {panel === 'settings' && <SettingsPanel onClose={() => setPanel(null)} context={context} chatId={chatId} onContext={() => setContextOpen(true)} />}
-      {panel === 'activity' && <ActivityPanel chatId={chatId} plan={plan} running={streaming} tick={tick} tab={activityTab}
+      {panel === 'settings' && <PanelSlot id="settings"><SettingsPanel onClose={() => setPanel(null)} context={context} chatId={chatId} onContext={() => setContextOpen(true)} /></PanelSlot>}
+      {panel === 'activity' && <PanelSlot id="activity"><ActivityPanel chatId={chatId} plan={plan} running={streaming} tick={tick} tab={activityTab}
         setTab={(tab) => { setActivityTab(tab); setSourceTurn(null) }} onClose={() => setPanel(null)}
         sources={sources} research={research} filtered={Boolean(filteredSources)} onShowAll={() => setSourceTurn(null)} onDocument={setDocumentSource}
-        onReview={async (text) => { const ok = await send(text, []); if (ok) toast('Richiesta inviata al modello'); return ok }} />}
+        onReview={async (text) => { const ok = await send(text, []); if (ok) toast('Richiesta inviata al modello'); return ok }} /></PanelSlot>}
       {documentSource && <DocumentSourceDialog source={documentSource} chatId={chatId} onClose={() => setDocumentSource(null)}
         onOpenFile={(file) => { setDocumentSource(null); setSelectedFile(file) }} />}
       {selectedFile && <WorkspaceFileDialog chatId={chatId} file={selectedFile} onClose={() => setSelectedFile(null)} />}
-      {panel === 'artifact' && chat && <ArtifactPanel chatId={chatId} items={artifacts} selected={artifactPath} onSelect={setArtifactPath}
-        tick={tick} onClose={() => setPanel(null)} />}
-      {panel === 'browser' && <BrowserPanel chatId={chatId} onClose={() => setPanel(null)} streaming={streaming} approval={live?.approval}
-        onApprove={approve} onStop={stop} doc={browserDoc} onCloseDoc={() => setBrowserDoc(null)} />}
+      {panel === 'artifact' && chat && <PanelSlot id="artifact"><ArtifactPanel chatId={chatId} items={artifacts} selected={artifactPath} onSelect={setArtifactPath}
+        tick={tick} onClose={() => setPanel(null)} /></PanelSlot>}
+      {panel === 'browser' && <PanelSlot id="browser"><BrowserPanel chatId={chatId} onClose={() => setPanel(null)} streaming={streaming} approval={live?.approval}
+        onApprove={approve} onStop={stop} doc={browserDoc} onCloseDoc={() => setBrowserDoc(null)} /></PanelSlot>}
       {review && <Modal title="Avvia esecuzione" className="modal-fixed-actions" width={690}
         onClose={() => { if (!executingProposal) setProposalId(null) }} footer={<>
           <button className="btn" disabled={executingProposal} onClick={() => setProposalId(null)}>Annulla</button>
@@ -875,7 +880,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
         onChange={(content) => setDraft((previous) => ({ ...previous, content }))} onSubmit={submitEdit} />}
       {versionsOpen && <ChatVersionsDialog chatId={chatId} running={streaming} onClose={() => setVersionsOpen(false)}
         onRestored={() => { setVersionsOpen(false); setSubmittedDraft(null); stick.current = true; observe(true); toast('Versione ripristinata') }} />}
-      {contextOpen && chat && <ChatContextDialog chat={chat} messages={messages} context={context} running={streaming}
+      {contextOpen && chat && <ChatContextDialog chat={chat} messages={messages} context={context} running={streaming} anchor={contextOpen === true ? null : contextOpen}
         onClose={() => setContextOpen(false)} onChanged={() => observe()} />}
       {exportOpen && chat && <ChatExportDialog chatId={chatId} onClose={() => setExportOpen(false)} />}
       {remotePrompt !== null && chat && <RemoteJobsDialog chatId={chatId} initialPrompt={remotePrompt} onClose={() => setRemotePrompt(null)}

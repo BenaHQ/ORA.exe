@@ -7,12 +7,14 @@ import EnginePage from './EnginePage'
 import EngineUpdates from './EngineUpdates'
 import ModelsPage from './ModelsPage'
 import { KnowledgePage, ProjectPage, SettingsPage, SkillsPage, ToolsPage } from './Pages'
+import AppearancePage from './AppearancePage'
 import MemoryPage from './MemoryPage'
 import SchedulesPage from './SchedulesPage'
 import PluginsPage from './PluginsPage'
 import LibraryPage from './LibraryPage'
 import ConnectorsPage from './ConnectorsPage'
 import { AreaTabs } from './areas'
+import { TipLayer } from './ui'
 
 export default function App() {
   const { route, setPalette } = useApp()
@@ -35,6 +37,7 @@ export default function App() {
     case 'skills': page = <SkillsPage />; break
     case 'tools': page = <ToolsPage />; break
     case 'settings': page = <SettingsPage />; break
+    case 'appearance': page = <AppearancePage />; break
     case 'schedules': page = <SchedulesPage />; break
     case 'plugins': page = <PluginsPage />; break
     case 'library': page = <LibraryPage />; break
@@ -53,6 +56,7 @@ export default function App() {
         <Palette />
       </div>
       <EngineUpdates />
+      <TipLayer />
     </>
   )
 }

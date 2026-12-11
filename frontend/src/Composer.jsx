@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUp, BookOpen, ChartPie, Check, FileCode, FileText, Globe, Image as ImageIcon, ListChecks, ListPlus, MemoryStick, Monitor, Paperclip, Plug, Shield,
-  ShieldAlert, ShieldCheck, ShieldQuestion, Sparkles, Square, Wrench, X,
+  ArrowUp, AtSign, BookOpen, ChartPie, Check, ChevronDown, FileCode, FileText, Globe, Image as ImageIcon, ListChecks, ListPlus, MemoryStick, Monitor, Paperclip,
+  Plug, Plus, Shield, ShieldAlert, ShieldCheck, ShieldQuestion, Slash, Sparkles, Square, Wrench, X,
 } from 'lucide-react'
 import { useApp } from './store'
 import { api, fmtBytes } from './api'
@@ -12,14 +12,14 @@ import { contextInput, formatContextNumber } from './contextUsage'
 import { useComposerDraft } from './composerDrafts'
 
 export const TOOL_GROUPS = [
-  { id: 'web', label: 'Ricerca web', icon: Globe },
-  { id: 'knowledge', label: 'Documenti', icon: BookOpen },
-  { id: 'memory', label: 'Memoria', icon: MemoryStick },
-  { id: 'browser', label: 'Browser', icon: Monitor },
-  { id: 'files', label: 'File e Python', icon: FileCode },
-  { id: 'skills', label: 'Skill', icon: Sparkles },
-  { id: 'mcp', label: 'Server MCP', icon: Plug },
-  { id: 'images', label: 'Immagini locali', icon: ImageIcon },
+  { id: 'web', label: 'Ricerca web', icon: Globe, tip: 'Cerca sul web e legge le pagine per risposte aggiornate, con le fonti' },
+  { id: 'knowledge', label: 'Documenti', icon: BookOpen, tip: 'Consulta i documenti caricati in Conoscenza' },
+  { id: 'memory', label: 'Memoria', icon: MemoryStick, tip: 'Ricorda e richiama ciò che conta tra una chat e l’altra' },
+  { id: 'browser', label: 'Browser', icon: Monitor, tip: 'Naviga nel browser integrato: apre pagine, clicca, compila' },
+  { id: 'files', label: 'File e Python', icon: FileCode, tip: 'Legge e scrive file nella cartella di lavoro ed esegue Python' },
+  { id: 'skills', label: 'Skill', icon: Sparkles, tip: 'Usa le skill installate per compiti specifici' },
+  { id: 'mcp', label: 'Server MCP', icon: Plug, tip: 'Usa gli strumenti dei server MCP configurati' },
+  { id: 'images', label: 'Immagini locali', icon: ImageIcon, tip: 'Genera immagini con un modello locale' },
 ]
 
 export const PERMISSION_MODES = [
@@ -28,32 +28,69 @@ export const PERMISSION_MODES = [
   { id: 'auto', label: 'Automatico', icon: ShieldCheck, desc: 'Scrive i file. Chiede conferma per cancellazioni, codice e MCP' },
   { id: 'full', label: 'Accesso completo', icon: ShieldAlert, desc: 'Esegue i tool abilitati. La cancellazione integrata richiede conferma' },
 ]
+const PLAN_MODE = { id: 'plan', label: 'Piano', icon: ListChecks, desc: 'Solo consultazione: prepara una proposta da approvare prima di agire' }
 
-/* ------------------------------------------------------------------ permessi */
-function PermissionPicker({ restricted }) {
+/* ------------------------------------------------------------------ permessi (e modalità Piano) */
+function PermissionPicker({ restricted, showModes, allowsPlan }) {
   const { options, setOptions } = useApp()
   const [open, setOpen] = useState(false)
   const [fallback, setFallback] = useState('ask')
   useEffect(() => { api.get('/api/settings').then((s) => setFallback(s.permissions?.mode || 'ask')).catch(() => {}) }, [])
   const cur = PERMISSION_MODES.find((m) => m.id === (options.permission_mode || fallback)) || PERMISSION_MODES[0]
+  const planning = options.planning === true
+  const shown = planning ? PLAN_MODE : cur
   const isCli = (options.model || '').startsWith('cli:')
+  if (!showModes && !allowsPlan && !planning) return null
+  const choose = (patch) => { setOptions((previous) => ({ ...previous, ...patch })); setOpen(false) }
   return (
     <div style={{ position: 'relative' }}>
-      <button className={`chip ${cur.id === 'full' ? 'warn' : ''}`} title="Permessi" onClick={() => setOpen(!open)}>
-        <cur.icon size={14} /> {cur.label}
+      <button className={`chip bar-chip ${shown.id === 'full' ? 'warn' : planning ? 'on' : ''}`} aria-haspopup="menu" aria-expanded={open}
+        data-tip={planning ? 'Modalità Piano attiva' : 'Permessi del modello'} onClick={() => setOpen(!open)}>
+        <shown.icon size={14} /> {shown.label} <ChevronDown size={12} />
       </button>
-      <Popover open={open} onClose={() => setOpen(false)} style={{ bottom: 40, left: 0, width: 300, padding: 6 }}>
-        <div className="menu-head">Permessi {isCli ? 'della CLI' : 'del modello'}</div>
-        {PERMISSION_MODES.map((m) => (
-          <div key={m.id} className="menu-item" style={{ cursor: 'pointer', alignItems: 'flex-start' }}
-            onClick={() => { setOptions({ permission_mode: m.id }); setOpen(false) }}>
-            <m.icon size={15} className={m.id === 'full' ? '' : 'muted'} style={{ marginTop: 2, color: m.id === 'full' ? 'var(--warning)' : undefined }} />
-            <div className="grow"><div style={{ fontWeight: 500 }}>{m.label}</div><div className="tiny muted">{m.desc}</div></div>
-            {m.id === cur.id && <Check size={14} className="muted" />}
+      <Popover open={open} onClose={() => setOpen(false)} style={{ bottom: 36, left: 0, width: 310, padding: 6 }}>
+        {showModes && <>
+          <div className="menu-head">Permessi {isCli ? 'della CLI' : 'del modello'}</div>
+          {PERMISSION_MODES.map((m) => (
+            <div key={m.id} className="menu-item" style={{ cursor: 'pointer', alignItems: 'flex-start' }}
+              onClick={() => choose({ permission_mode: m.id, planning: false })}>
+              <m.icon size={15} className={m.id === 'full' ? '' : 'muted'} style={{ marginTop: 2, color: m.id === 'full' ? 'var(--warning)' : undefined }} />
+              <div className="grow"><div style={{ fontWeight: 500 }}>{m.label}</div><div className="tiny muted">{m.desc}</div></div>
+              {!planning && m.id === cur.id && <Check size={14} className="muted" />}
+            </div>
+          ))}
+        </>}
+        {(allowsPlan || planning) && <>
+          {showModes && <div className="menu-sep" />}
+          <div className="menu-item" style={{ cursor: 'pointer', alignItems: 'flex-start' }}
+            onClick={() => choose({ planning: !planning })}>
+            <PLAN_MODE.icon size={15} className={planning ? '' : 'muted'} style={{ marginTop: 2, color: planning ? 'var(--primary)' : undefined }} />
+            <div className="grow"><div style={{ fontWeight: 500 }}>{PLAN_MODE.label}</div><div className="tiny muted">{PLAN_MODE.desc}</div></div>
+            {planning && <Check size={14} className="muted" />}
           </div>
-        ))}
+        </>}
         {restricted && <div className="tiny muted" style={{ padding: '6px 10px 4px' }}>I permessi cartella del progetto hanno priorità.</div>}
         {isCli && !restricted && <div className="tiny faint" style={{ padding: '6px 10px 4px' }}>Per le CLI la modalità viene tradotta nei loro permessi (es. modifiche ai file consentite in Automatico).</div>}
+      </Popover>
+    </div>
+  )
+}
+
+/* ------------------------------------------------------------------ + : allegati, file citati, comandi */
+function AddMenu({ disabled, onAttach, onMention, onCommand }) {
+  const [open, setOpen] = useState(false)
+  const run = (fn) => () => { setOpen(false); fn() }
+  return (
+    <div style={{ position: 'relative' }}>
+      <button className={`icon-btn add-btn ${open ? 'on' : ''}`} disabled={disabled} aria-label="Aggiungi" aria-haspopup="menu" aria-expanded={open}
+        data-tip="Allega file, cita un file o usa un comando" onClick={() => setOpen(!open)}><Plus size={18} /></button>
+      <Popover open={open} onClose={() => setOpen(false)} style={{ bottom: 40, left: 0, width: 220, padding: 6 }}>
+        <button className="menu-item" data-tip="PDF, Office, codice, immagini, audio… oppure trascinali sul campo" data-tip-side="right"
+          onClick={run(onAttach)}><Paperclip size={15} className="muted" /><span className="grow">Allega file</span></button>
+        <button className="menu-item" onClick={run(onMention)}><AtSign size={15} className="muted" />
+          <span className="grow">Cita un file</span><kbd>@</kbd></button>
+        <button className="menu-item" onClick={run(onCommand)}><Slash size={15} className="muted" />
+          <span className="grow">Comandi e skill</span><kbd>/</kbd></button>
       </Popover>
     </div>
   )
@@ -68,7 +105,7 @@ function ContextRing({ context, onClick }) {
   const hint = input == null ? 'Gestisci contesto' : `${context.inputTokens == null ? '≈ ' : ''}${formatContextNumber(input)} token in ingresso${
     limit ? ` su ${formatContextNumber(limit)}` : ''} · ${context.model || 'modello della richiesta'}`
   return (
-    <button className="icon-btn ctx-mini" onClick={onClick} aria-label="Gestisci contesto" aria-haspopup="dialog" title={hint}>
+    <button className="icon-btn ctx-mini" onClick={(e) => onClick(e.currentTarget.getBoundingClientRect())} aria-label="Gestisci contesto" aria-haspopup="dialog" data-tip={hint}>
       {pct == null ? <ChartPie size={16} aria-hidden="true" /> : <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="7" fill="none" stroke="var(--border-strong)" strokeWidth="2.5" />
         <circle cx="9" cy="9" r="7" fill="none" stroke={pct > 75 ? 'var(--warning)' : 'var(--primary)'} strokeWidth="2.5" strokeLinecap="round"
           strokeDasharray={`${(pct / 100) * c} ${c}`} transform="rotate(-90 9 9)" /></svg>}
@@ -285,6 +322,24 @@ export default function Composer({ modelPicker = null, onSend, onStop, onQueue, 
     return () => window.removeEventListener('lumen:composer-insert', onInsert)
   }, [setText])
   const removeAttachment = (id) => change((current) => ({ ...current, attachments: current.attachments.filter((item) => item.id !== id) }))
+  // Dal menu +: scrive @ o / nel testo e apre i suggerimenti come se fossero stati digitati.
+  const insertTrigger = (kind) => {
+    const el = ta.current
+    if (!el) return
+    let next, caret
+    if (kind === '/') {
+      next = text.startsWith('/') ? text : `/${text}`
+      caret = 1
+    } else {
+      const at = el.selectionStart ?? text.length
+      const before = text.slice(0, at)
+      const lead = before && !/\s$/.test(before) ? ' ' : ''
+      next = `${before}${lead}@${text.slice(at)}`
+      caret = at + lead.length + 1
+    }
+    setText(next)
+    requestAnimationFrame(() => { el.focus(); el.setSelectionRange(caret, caret); updateTok(next, caret) })
+  }
 
   const onKeyDown = (e) => {
     if (tok && items.length) {
@@ -298,6 +353,7 @@ export default function Composer({ modelPicker = null, onSend, onStop, onQueue, 
 
   const canSend = ready && Boolean(text.trim() || attachments.length)
   return (
+    <>
     <div className="composer" onDragOver={(e) => e.preventDefault()} onDrop={(e) => { e.preventDefault(); addFiles(e.dataTransfer.files) }}>
       {tok && (
         <div className="mention-pop">
@@ -328,7 +384,7 @@ export default function Composer({ modelPicker = null, onSend, onStop, onQueue, 
         </div>)}
       </div>}
       <textarea ref={ta} rows={1} value={text} disabled={!ready}
-        placeholder={!ready ? 'Apro la bozza…' : placeholder || (streaming ? 'Scrivi il prossimo messaggio: parte quando il modello ha finito…' : 'Scrivi un messaggio… (@ per citare un file, / per comandi e skill)')}
+        placeholder={!ready ? 'Apro la bozza…' : placeholder || (streaming ? 'Scrivi il prossimo messaggio: parte quando il modello ha finito…' : 'Scrivi un messaggio…')}
         onChange={(e) => { setText(e.target.value); updateTok(e.target.value, e.target.selectionStart) }}
         onClick={(e) => updateTok(text, e.currentTarget.selectionStart)}
         onBlur={() => setTimeout(() => setTok(null), 120)}
@@ -345,27 +401,24 @@ export default function Composer({ modelPicker = null, onSend, onStop, onQueue, 
       </div>}
       <div className="composer-row">
         <input ref={fileRef} type="file" multiple hidden onChange={(e) => { addFiles(e.target.files); e.target.value = '' }} />
-        <button className="icon-btn" disabled={!ready} title="Allega file (PDF, Word, codice, immagini, audio…)" onClick={() => fileRef.current?.click()}><Paperclip size={17} /></button>
-        {(isCli || allowsTools) && <PermissionPicker restricted={restricted} />}
-        {(!isCli || planning) && <button className={`chip ${planning ? 'on' : ''}`} aria-pressed={planning}
-          title="Modalità Piano. Consulta le fonti e prepara una proposta da approvare."
-          onClick={() => setOptions((previous) => ({ ...previous, planning: !previous.planning }))}>
-          <ListChecks size={14} /> Piano
-        </button>}
-        <EffortPicker />
+        <AddMenu disabled={!ready} onAttach={() => fileRef.current?.click()} onMention={() => insertTrigger('@')} onCommand={() => insertTrigger('/')} />
         {allowsTools && <>
-          <button className={`chip ${enabled.has('web') ? 'on' : ''}`} onClick={() => toggle('web')}><Globe size={14} /> Web</button>
-          {enabled.has('browser') && <button className="chip on composer-browser-chip" title="Browser attivo: il modello può navigare nel pannello accanto alla chat. Clicca per disattivarlo."
+          <button className={`chip ${enabled.has('web') ? 'on' : ''}`} aria-pressed={enabled.has('web')} data-tip={TOOL_GROUPS[0].tip}
+            onClick={() => toggle('web')}><Globe size={14} /> Web</button>
+          {enabled.has('browser') && <button className="chip on composer-browser-chip"
+            data-tip="Il modello può navigare nel pannello accanto alla chat · clic per disattivare"
             onClick={() => toggle('browser')}><Monitor size={14} /> Browser <X size={12} /></button>}
           <div style={{ position: 'relative' }}>
-            <button className={`chip ${enabled.size > (enabled.has('web') ? 1 : 0) ? 'on' : ''}`} onClick={() => setToolsOpen(!toolsOpen)}>
+            <button className={`chip ${enabled.size > (enabled.has('web') ? 1 : 0) ? 'on' : ''}`} aria-expanded={toolsOpen}
+              data-tip="Scegli gli strumenti che il modello può usare" onClick={() => setToolsOpen(!toolsOpen)}>
               <Wrench size={14} /> Strumenti {enabled.size - (enabled.has('web') ? 1 : 0) > 0 && <span>· {enabled.size - (enabled.has('web') ? 1 : 0)}</span>}
             </button>
             <Popover open={toolsOpen} onClose={() => setToolsOpen(false)} style={{ bottom: 40, left: 0, width: 260, padding: 6 }}>
               <div className="menu-head">Strumenti del modello</div>
               {TOOL_GROUPS.filter((g) => g.id !== 'web' && (g.id !== 'images' || canGenerateImages) &&
                 (!(restricted || planning) || (g.id !== 'mcp' && g.id !== 'browser'))).map((g) => (
-                <div key={g.id} className="menu-item" onClick={() => toggle(g.id)}>
+                <div key={g.id} className="menu-item" style={{ cursor: 'pointer' }} data-tip-side="right"
+                  data-tip={planning && g.id === 'files' ? 'In modalità Piano legge i file ma non li modifica' : g.tip} onClick={() => toggle(g.id)}>
                   <g.icon size={15} className="muted" /><span className="grow">
                     {planning && g.id === 'files' ? 'File in lettura' : restricted && g.id === 'files' ? 'File' : g.label}
                   </span>
@@ -376,20 +429,27 @@ export default function Composer({ modelPicker = null, onSend, onStop, onQueue, 
           </div>
         </>}
         <div className="composer-actions">
-          {modelPicker}
-          {onContext && <ContextRing context={context} onClick={onContext} />}
           {queued > 0 && (onQueue ? <button className="chip" onClick={onQueue} aria-label={`Gestisci coda (${queued})`} aria-haspopup="dialog">
             <ListPlus size={13} /> {queued} in coda
           </button> : <span className="tiny muted row"><ListPlus size={13} /> {queued} in coda</span>)}
-          {streaming && <button className={canSend ? 'icon-btn' : 'send-btn'} title="Interrompi" onClick={onStop}>
+          {streaming && <button className={canSend ? 'icon-btn' : 'send-btn'} data-tip="Interrompi" aria-label="Interrompi" onClick={onStop}>
             <Square size={13} fill="currentColor" />
           </button>}
-          {(!streaming || canSend) && <button className="send-btn" title={streaming ? 'Metti in coda' : 'Invia'}
+          {(!streaming || canSend) && <button className="send-btn" aria-label={streaming ? 'Metti in coda' : 'Invia'} data-tip={streaming ? 'Metti in coda' : undefined}
             disabled={!canSend || blocked || sending} onClick={send}>
             {streaming ? <ListPlus size={17} /> : <ArrowUp size={18} />}
           </button>}
         </div>
       </div>
     </div>
+    <div className="composer-bar">
+      <PermissionPicker restricted={restricted} showModes={isCli || allowsTools} allowsPlan={!isCli} />
+      <div className="composer-bar-right">
+        {modelPicker}
+        <EffortPicker />
+        {onContext && <ContextRing context={context} onClick={onContext} />}
+      </div>
+    </div>
+    </>
   )
 }

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   ArrowLeft, ArrowRight, Check, Download, FileText, Hand, History, LoaderCircle, Monitor, MoreHorizontal, RotateCw,
-  ScanText, Settings, ShieldAlert, Square, Trash2, X,
+  Maximize2, Minimize2, ScanText, Settings, ShieldAlert, Square, Trash2, X,
 } from 'lucide-react'
 import { api, streamGet } from './api'
 import { useApp } from './store'
@@ -133,6 +133,13 @@ export default function BrowserPanel({ chatId, onClose, streaming, approval, onA
   const [blocked, setBlocked] = useState(null)
   const [challenge, setChallenge] = useState(null)
   const [downloads, setDownloads] = useState([])
+  const [full, setFull] = useState(false)
+  useEffect(() => {
+    if (!full) return
+    const k = (e) => { if (e.key === 'Escape' && !document.querySelector('.overlay')) setFull(false) }
+    window.addEventListener('keydown', k)
+    return () => window.removeEventListener('keydown', k)
+  }, [full])
   const [manual, setManual] = useState(false)
   const [select, setSelect] = useState(null)       // null | { start, end } in coordinate del pannello
   const [selecting, setSelecting] = useState(false)
@@ -310,12 +317,15 @@ export default function BrowserPanel({ chatId, onClose, streaming, approval, onA
   </>
 
   return (
-    <div className="side-panel wide browser-panel">
+    <div className={`side-panel wide browser-panel ${full ? 'full' : ''}`}>
       <div className="sp-head"><Monitor size={16} />
         <h4 className="ellipsis" title={st.title || ''}>{tab === 'doc' && doc ? 'Documento' : (st.title || 'Browser integrato')}</h4>
         {streaming && <span className="chip browser-live"><span className="dot" /> {manual ? 'Stai controllando tu' : 'Il modello sta navigando'}</span>}
         {streaming && <button className="btn sm" title="Ferma il modello: completa tu il passaggio, poi chiedigli di continuare" onClick={onStop}>
           <Square size={12} fill="currentColor" /> Stop</button>}
+        <button className="icon-btn sm" data-tip={full ? 'Esci dallo schermo intero (Esc)' : 'Schermo intero'}
+          aria-label={full ? 'Esci dallo schermo intero' : 'Schermo intero'} onClick={() => setFull(!full)}>
+          {full ? <Minimize2 size={14} /> : <Maximize2 size={14} />}</button>
         <button className="icon-btn sm" title="Chiudi pannello" onClick={onClose}><X size={15} /></button>
       </div>
       {doc && <div className="seg sm browser-tabs">

@@ -211,6 +211,19 @@ def hidden_tools(cfg: dict | None = None) -> set[str]:
     return out
 
 
+def clean_home_page(value) -> str:
+    """Pagina iniziale delle nuove schede: un indirizzo http/https, oppure vuota per una scheda bianca."""
+    url = str(value or "").strip()
+    if not url:
+        return ""
+    if "://" not in url:
+        url = f"https://{url}"
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("La pagina iniziale deve essere un indirizzo http o https.")
+    return url
+
+
 def clean_patch(patch: dict) -> dict:
     """Valida un aggiornamento delle impostazioni del browser."""
     out: dict = {}
@@ -223,6 +236,8 @@ def clean_patch(patch: dict) -> dict:
         out["open_files"] = bool(patch["open_files"])
     if "save_searches" in patch:
         out["save_searches"] = bool(patch["save_searches"])
+    if "home_page" in patch:
+        out["home_page"] = clean_home_page(patch["home_page"])
     if "sites" in patch:
         sites = patch["sites"] or {}
         default = sites.get("default", "allow")

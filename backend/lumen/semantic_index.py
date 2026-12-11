@@ -131,7 +131,7 @@ def _update_batch(model: embeddings.Model, *, modality: str = "text") -> bool:
 
 
 def run(stopped: threading.Event) -> None:
-    from . import attachment_context, memory
+    from . import attachment_context, memory_files
 
     try:
         while not stopped.is_set():
@@ -139,7 +139,7 @@ def run(stopped: threading.Event) -> None:
             model = embeddings.installed()
             try:
                 if model:
-                    memories = memory.index_batch(model)
+                    memories = memory_files.index_batch(model)
                     attachments = attachment_context.index_batch(model, cancelled=stopped.is_set)
                     documents = not stopped.is_set() and _update_batch(model)
                     images = not stopped.is_set() and _update_batch(model, modality="image")
