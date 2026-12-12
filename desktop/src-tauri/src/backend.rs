@@ -15,26 +15,64 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Dove stanno sorgenti, interfaccia, dati e Python. Due modalità:
+///  - sviluppo: l'exe sta dentro il repo (o c'è LUMEN_ROOT); dati in repo/data, venv preparato da start.ps1;
+///  - installata: sorgenti, interfaccia e Python con le librerie (runtime/python) nelle risorse dell'app,
+///    tutto ciò che si scrive in %LOCALAPPDATA%\<identifier> (dati, log), che il disinstallatore sa eliminare.
+///    Nessun download e nessun servizio esterno all'avvio: l'app funziona così com'è su qualsiasi PC.
 #[derive(Clone)]
 pub struct Paths {
-    pub root: PathBuf,
+    /// Cartella che contiene il pacchetto `lumen` (cartella di lavoro del backend).
+    pub backend_dir: PathBuf,
+    pub static_dir: PathBuf,
     pub data: PathBuf,
     pub python: PathBuf,
+    pub logs: PathBuf,
+    /// true per l'app installata, false per il repo.
+    pub installed: bool,
+}
+
+fn is_source(dir: &Path) -> bool {
+    dir.join("backend").join("lumen").join("main.py").is_file()
 }
 
 impl Paths {
-    pub fn discover() -> Result<Paths, String> {
+    pub fn discover(resources: Option<PathBuf>, local_data: Option<PathBuf>) -> Result<Paths, String> {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let root = std::env::var_os("LUMEN_ROOT")
+        // Il repo vero ha anche la shell: target/release contiene solo la copia delle risorse dell'installer.
+        let is_repo = |d: &Path| is_source(d) && d.join("desktop").join("src-tauri").join("tauri.conf.json").is_file();
+        let repo = std::env::var_os("LUMEN_ROOT")
             .map(PathBuf::from)
-            .or_else(|| exe.ancestors().find(|d| d.join("backend").join("lumen").join("main.py").is_file()).map(Path::to_path_buf))
-            .ok_or("Cartella di Lumen non trovata: imposta LUMEN_ROOT.")?;
-        let data = std::env::var_os("LUMEN_DATA").map(PathBuf::from).unwrap_or_else(|| root.join("data"));
-        let python = std::env::var_os("LUMEN_PYTHON").map(PathBuf::from).unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
-                .join("LumenStudio").join("venv").join("Scripts").join("python.exe")
-        });
-        Ok(Paths { root, data, python })
+            .or_else(|| exe.ancestors().find(|d| is_repo(d)).map(Path::to_path_buf));
+        if let Some(root) = repo {
+            let data = std::env::var_os("LUMEN_DATA").map(PathBuf::from).unwrap_or_else(|| root.join("data"));
+            let app_dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LumenStudio");
+            let python = std::env::var_os("LUMEN_PYTHON")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| app_dir.join("venv").join("Scripts").join("python.exe"));
+            return Ok(Paths {
+                backend_dir: root.join("backend"),
+                static_dir: root.join("frontend").join("dist"),
+                data,
+                python,
+                logs: app_dir,
+                installed: false,
+            });
+        }
+        let res = resources.filter(|r| is_source(r)).ok_or("File di Lumen non trovati: reinstalla l'app.")?;
+        let local = local_data.ok_or("Cartella dei dati dell'app non disponibile.")?;
+        Ok(Paths {
+            backend_dir: res.join("backend"),
+            static_dir: res.join("frontend").join("dist"),
+            data: std::env::var_os("LUMEN_DATA").map(PathBuf::from).unwrap_or_else(|| local.join("data")),
+            python: res.join("runtime").join("python").join("python.exe"),
+            logs: local.join("logs"),
+            installed: true,
+        })
+    }
+
+    pub fn server_log(&self) -> PathBuf {
+        self.logs.join("server.log")
     }
 }
 
@@ -162,14 +200,20 @@ pub fn ensure(paths: &Paths, preferred: u16) -> Result<Backend, String> {
     }
     let port = if port_free(preferred) { preferred } else { free_port() };
     if !paths.python.is_file() {
-        return Err(format!("Python di Lumen non trovato in {}: esegui start.ps1 una volta.", paths.python.display()));
+        return Err(if paths.installed {
+            format!("Python di Lumen non trovato in {}: reinstalla l'app.", paths.python.display())
+        } else {
+            format!("Python di Lumen non trovato in {}: esegui start.ps1 una volta.", paths.python.display())
+        });
     }
-    let log_dir = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default()).join("LumenStudio");
-    let _ = std::fs::create_dir_all(&log_dir);
-    let log = std::fs::File::create(log_dir.join("server.log")).map_err(|e| e.to_string())?;
+    let _ = std::fs::create_dir_all(&paths.logs);
+    let log_path = paths.server_log();
+    let log = std::fs::File::create(&log_path).map_err(|e| e.to_string())?;
     let mut cmd = Command::new(&paths.python);
-    cmd.args(["-m", "lumen.main", "--no-tray", "--port", &port.to_string()])
-        .current_dir(paths.root.join("backend"))
+    cmd.args(["-m", "lumen.main", "--port", &port.to_string()])
+        .current_dir(&paths.backend_dir)
+        .env("LUMEN_DATA", &paths.data)
+        .env("LUMEN_STATIC", &paths.static_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log));
@@ -182,7 +226,7 @@ pub fn ensure(paths: &Paths, preferred: u16) -> Result<Backend, String> {
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(120) {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("Il backend si è chiuso subito ({status}): vedi %LOCALAPPDATA%\\LumenStudio\\server.log"));
+            return Err(format!("Il backend si è chiuso subito ({status}): vedi {}", log_path.display()));
         }
         if let Some(info) = read_run_file(&paths.data) {
             if info.port == port && verify(&info) {

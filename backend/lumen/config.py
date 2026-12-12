@@ -13,6 +13,8 @@ WINDOWS_POWERSHELL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.environ.get("LUMEN_DATA", ROOT / "data")).resolve()
+# Interfaccia compilata: nel repo frontend/dist, nell'app installata la passa la shell desktop.
+STATIC_DIR = Path(os.environ.get("LUMEN_STATIC", ROOT / "frontend" / "dist")).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 for sub in ("models", "skills", "workspace", "uploads", "browser", "logs"):
     (DATA_DIR / sub).mkdir(exist_ok=True)
@@ -20,10 +22,20 @@ for sub in ("models", "skills", "workspace", "uploads", "browser", "logs"):
 SETTINGS_PATH = DATA_DIR / "settings.json"
 HOME = Path.home()
 
+
+def hf_hub_cache() -> Path:
+    """Cache dei modelli Hugging Face come la usano huggingface_hub e le altre app (HF_HUB_CACHE, HF_HOME)."""
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"]).expanduser()
+    if os.environ.get("HF_HOME"):
+        return Path(os.environ["HF_HOME"]).expanduser() / "hub"
+    return HOME / ".cache" / "huggingface" / "hub"
+
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "app_port": 8890,
     "model_dirs": [
-        str(HOME / ".cache" / "huggingface" / "hub"),
+        str(hf_hub_cache()),
         str(DATA_DIR / "models"),
     ],
     "engines": {
@@ -110,14 +122,25 @@ def replace_setting(key: str, value: Any) -> dict[str, Any]:
         return _merge(DEFAULT_SETTINGS, saved)
 
 
+LLAMA_DIR = DATA_DIR / "engines" / "llamacpp"
+
+
+def own_llama_servers() -> list[Path]:
+    """Build di llama.cpp installate da Lumen (DATA_DIR/engines/llamacpp/b<build>/), la più recente per prima."""
+    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+    found = []
+    if LLAMA_DIR.is_dir():
+        for d in LLAMA_DIR.iterdir():
+            if d.is_dir() and d.name[:1] == "b" and d.name[1:].isdigit():
+                found += [(int(d.name[1:]), p) for p in d.rglob(exe)]
+    return [p for _, p in sorted(found, key=lambda t: t[0], reverse=True)]
+
+
 def find_llama_server() -> str | None:
+    """llama.cpp è gestito da Lumen: quello scelto nelle impostazioni, poi le build scaricate da Lumen.
+    Non si usano installazioni di altre app (ad esempio Unsloth Studio): l'app funziona da sola su ogni PC."""
     configured = load_settings()["engines"]["llamacpp"].get("binary")
-    candidates = [
-        configured,
-        str(HOME / ".unsloth" / "llama.cpp" / "build" / "bin" / "Release" / "llama-server.exe"),
-        str(HOME / ".unsloth" / "llama.cpp" / "build" / "bin" / "llama-server"),
-        shutil.which("llama-server"),
-    ]
+    candidates = [configured, *own_llama_servers(), shutil.which("llama-server")]
     for c in candidates:
         if c and Path(c).is_file():
             return str(Path(c))

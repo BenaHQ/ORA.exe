@@ -33,12 +33,12 @@ from . import auto_review, git_panel, github_review, model_comparison, open_with
 from . import app_identity, browser as browser_module, browser_policy
 from .browser import legacy_browser as browser  # pannello legacy; gli strumenti usano browser.browser
 from .shell_link import link as shell_link
-from .config import DATA_DIR, ROOT, find_audio_server, find_llama_server, find_strata, load_settings, replace_setting, save_settings
+from .config import DATA_DIR, STATIC_DIR, find_audio_server, find_llama_server, find_strata, load_settings, replace_setting, save_settings
 from . import embeddings, engine_updates, extensa, library, media_clips, office, strata
 from .engines import CREATE_NO_WINDOW, manager
 from .mcp_client import mcp_manager
 
-STATIC = ROOT / "frontend" / "dist"
+STATIC = STATIC_DIR
 
 
 @asynccontextmanager
@@ -61,10 +61,12 @@ async def lifespan(app: FastAPI):
     indexing_stop = threading.Event()
     indexing = asyncio.create_task(asyncio.to_thread(semantic_index.run, indexing_stop))
     scheduler = asyncio.create_task(schedules.loop())
+    llama_setup = asyncio.create_task(engine_updates.updates.auto_install_llama())
     try:
         yield
     finally:
         scheduler.cancel()
+        llama_setup.cancel()
         terminal.shutdown()
         indexing_stop.set()
         semantic_index.wake.set()
@@ -2613,7 +2615,7 @@ def _port(argv: list[str]) -> int:
 
 
 def run() -> None:
-    """Server nel thread secondario, icona nella tray nel principale (su Windows). Con --no-tray solo il server."""
+    """Solo il server: finestra e icona nella tray sono della shell desktop (desktop/src-tauri)."""
     import atexit
     import sys
 
@@ -2625,24 +2627,7 @@ def run() -> None:
     _server = server
     app_identity.write_run_file(port)
     atexit.register(app_identity.remove_run_file)
-    if "--no-tray" in sys.argv or sys.platform != "win32":
-        server.run()
-        return
-    th = threading.Thread(target=server.run, daemon=True)
-    th.start()
-
-    def stop() -> None:
-        # La tray non invia un segnale di sistema, quindi avvisa direttamente gli stream SSE.
-        AppStatus.should_exit = True
-        server.should_exit = True
-        th.join(timeout=30)
-
-    try:
-        from .tray import Tray
-        Tray(port, stop).run()
-    except Exception as e:  # senza tray il server resta comunque attivo
-        print(f"[lumen] tray non disponibile: {e}", file=sys.stderr)
-        th.join()
+    server.run()
 
 
 if __name__ == "__main__":

@@ -2,33 +2,61 @@
 
 Un'app locale in stile Unsloth Studio (senza la parte di training) per usare modelli in locale con **llama.cpp**, **Strata** o **Extensa**, più gli abbonamenti Claude / ChatGPT / Gemini (via Antigravity) tramite le loro CLI ufficiali.
 
-## Avvio
+## L'app
+
+Lumen Studio è un'app desktop Tauri: una shell in Rust (`desktop/src-tauri`) con la finestra WebView2, l'icona nella tray e il browser integrato, più il backend Python (`backend/`) che serve l'interfaccia React (`frontend/`) su 127.0.0.1. Non serve Chrome né Edge: WebView2 è un componente di Windows.
+
+Chiudere la finestra non ferma l'app: il backend (e il modello caricato) restano attivi nella tray. Dall'icona: clic per riaprire la finestra, tasto destro per vedere il modello caricato, scaricarlo (libera la VRAM) o uscire.
+
+### Installazione
+
+Esegui `Lumen Studio_<versione>_x64-setup.exe`: installa l'app per l'utente corrente (senza permessi di amministratore) con il collegamento nel menu Start. Il setup contiene già tutto ciò che serve all'app (Python 3.12 con le sue librerie e l'interfaccia): niente da installare a parte, nessun servizio esterno. Al primo avvio, se sul PC non c'è llama.cpp, Lumen scarica da sé la build adatta all'hardware (CUDA con una GPU NVIDIA, Vulkan con AMD o Intel Arc, altrimenti CPU) e ne mostra l'avanzamento in Impostazioni → Engine; gli altri engine (Strata, Extensa, audio, immagini) si installano solo se li scegli tu. Il setup non è firmato: Windows SmartScreen può chiedere conferma ("Ulteriori informazioni" → "Esegui comunque").
+
+Dove stanno i file dell'app installata:
+
+| Cosa | Percorso |
+|---|---|
+| Programma | `%LOCALAPPDATA%\Lumen Studio` |
+| Dati (chat, impostazioni, memoria, modelli scaricati) | `%LOCALAPPDATA%\studio.lumen.desktop\data` |
+| llama.cpp scaricato da Lumen | `%LOCALAPPDATA%\studio.lumen.desktop\data\engines\llamacpp` |
+| Log | `%LOCALAPPDATA%\studio.lumen.desktop\logs` (`shell.log` con le fasi di avvio, `server.log`) |
+
+Il disinstallatore chiede se eliminare anche i dati. Per portare i dati di un'installazione dal repo, chiudi Lumen e copia il contenuto di `<repo>\data` in `%LOCALAPPDATA%\studio.lumen.desktop\data`.
+
+### Creare l'installer
+
+Servono Rust (`winget install Rustlang.Rustup`), i Visual Studio Build Tools con "Sviluppo desktop C++", Node.js e uv.
+
+```powershell
+npm --prefix desktop install
+npm --prefix desktop run build
+```
+
+Il comando (`desktop/scripts/prepare-bundle.ps1`) compila l'interfaccia, prepara in `desktop\build\runtime` un Python 3.12 autonomo con le librerie del backend alle versioni di `backend/uv.lock` (lo rifà solo se cambiano) e produce `desktop\src-tauri\target\release\bundle\nsis\Lumen Studio_<versione>_x64-setup.exe` (circa 80 MB).
+
+### Sviluppo dal repo
 
 ```powershell
 .\start.ps1
 ```
 
-La prima volta prepara l'ambiente Python (con `uv`) e compila l'interfaccia, poi apre l'app in una finestra di Chrome senza barre. Opzioni:
+Allinea l'ambiente Python (`uv sync`), compila l'interfaccia e la shell se mancano e apre l'app. In questa modalità i dati stanno in `<repo>\data` e il venv in `%LOCALAPPDATA%\LumenStudio\venv`. Opzioni:
 
-- `-NoBrowser` avvia solo il server (http://127.0.0.1:8890)
-- `-Rebuild` ricompila l'interfaccia
+- `-Rebuild` ricompila interfaccia e shell
+- `-NoBrowser` avvia solo il server su http://127.0.0.1:8890, senza finestra (debug)
 
-Chiudere la finestra non ferma l'app: il server (e il modello caricato) restano attivi e Lumen compare nella tray di Windows. Dall'icona: clic per riaprire la finestra, tasto destro per vedere il modello caricato, scaricarlo (libera la VRAM) o uscire.
-
-Per fermare tutto (app ed engine) anche da terminale:
+Per fermare tutto (app ed engine) da terminale, sia dal repo sia installata:
 
 ```powershell
 .\stop.ps1
 ```
-
-Requisiti: `uv`, Node.js (solo per compilare l'interfaccia), Chrome o Edge (per il browser integrato).
 
 ## Cosa c'è
 
 | Sezione | Cosa fa |
 |---|---|
 | **Chat** | Streaming, ragionamento comprimibile con livello di effort (per i modelli locali i livelli sono letti dal chat template; per Claude, Codex e Antigravity si sceglie modello ed effort dal selettore), immagini (modelli con mmproj), statistiche tok/s, modifica/rigenera, compattazione del contesto automatica e manuale |
-| **Modelli** | I tuoi GGUF (cache Hugging Face, Unsloth Studio, `data/models`) con stima "sta in GPU / GPU+RAM"; ricerca e download dall'hub HF con proiettore visione |
+| **Modelli** | I tuoi GGUF (cache Hugging Face, `data/models` e le cartelle aggiunte in Impostazioni) con stima "sta in GPU / GPU+RAM"; ricerca e download dall'hub HF con proiettore visione |
 | **Engine e tuning** | Una pagina per modello: scegli l'engine (llama.cpp o Strata) e regoli i parametri raggruppati (contesto, KV cache, MoE/offload, batch, ragionamento, visione, speculative decoding, RoPE, avanzate). Comando generato visibile, log in tempo reale, benchmark con storico. Le impostazioni restano salvate per modello e per engine |
 | **Conoscenza** | Indice locale globale o per progetto. Ricerca per parole e significato su documenti, immagini, audio e video con EmbeddingGemma 2 |
 | **Memoria** | Fatti che il modello salva e ritrova tra le chat |
@@ -239,7 +267,7 @@ Con **Ollama**, Lumen propone `http://127.0.0.1:11434` e cerca i modelli già pr
 
 ## Engine
 
-**llama.cpp**: viene usato il `llama-server` installato da Unsloth Studio (rilevato da solo, con le librerie CUDA). Puoi indicarne un altro in Impostazioni.
+**llama.cpp**: lo gestisce Lumen. Se manca lo scarica dalle release ufficiali di ggml-org (checksum verificato) in `data/engines/llamacpp/<build>` e propone gli aggiornamenti in Impostazioni → Engine. Puoi indicare un altro `llama-server` in Impostazioni; non vengono usate installazioni di altre app.
 
 Default scelti in base ai benchmark su RTX 5060 Laptop 8 GB:
 
