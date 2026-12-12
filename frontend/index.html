@@ -7,6 +7,12 @@
     <title>Lumen Studio</title>
     <script>
       try { document.documentElement.dataset.theme = localStorage.getItem('lumen-theme') || 'dark' } catch { document.documentElement.dataset.theme = 'dark' }
+      // Tema di sistema e scala dell'interfaccia prima del primo disegno (il resto lo applica appearance.js)
+      try {
+        var a = JSON.parse(localStorage.getItem('lumen-appearance') || '{}')
+        if (a.followSystem && window.matchMedia) document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'
+        if (a.scale && a.scale !== 100) { document.documentElement.style.zoom = String(a.scale / 100); document.documentElement.style.setProperty('--ui-zoom', String(a.scale / 100)) }
+      } catch { /* preferenze assenti */ }
     </script>
   </head>
   <body>

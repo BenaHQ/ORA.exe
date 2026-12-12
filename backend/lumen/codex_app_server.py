@@ -9,7 +9,7 @@ import shutil
 import uuid
 from asyncio import create_subprocess_exec
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -272,9 +272,10 @@ async def turn_events(conn: Connection, tid: str, turn_id: str, early: deque[dic
 
 
 async def stream(binary: str, prompt: str, model: str, session: str | None, cwd: Path,
-                 effort: str, fresh_prompt: Callable[[], str], cancel: asyncio.Event) -> AsyncIterator[dict]:
+                 effort: str, fresh_prompt: Callable[[], str], cancel: asyncio.Event,
+                 extra_args: Sequence[str] = ()) -> AsyncIterator[dict]:
     process = await create_subprocess_exec(
-        native_binary(binary), "app-server", "--listen", "stdio://", cwd=str(cwd),
+        native_binary(binary), "app-server", "--listen", "stdio://", *extra_args, cwd=str(cwd),
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         creationflags=CREATE_NO_WINDOW, limit=8 * 1024 * 1024,
     )

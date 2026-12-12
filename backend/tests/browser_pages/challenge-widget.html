@@ -1,0 +1,15 @@
+<!doctype html><html lang="it"><meta charset="utf-8"><title>Prova 1 - widget non bloccante</title>
+<!-- Atteso: nessun avviso bloccante (stato none o widget). Turnstile che passa sempre + badge reCAPTCHA invisibile. -->
+<body data-expected="widget">
+<style>body{font:16px system-ui;margin:32px;max-width:720px}</style>
+<h1>Pagina utilizzabile con widget di verifica</h1>
+<p>Questa pagina contiene un Turnstile che si risolve da solo e il badge di reCAPTCHA invisibile. Si può leggere e usare normalmente.</p>
+<form onsubmit="event.preventDefault(); document.getElementById('out').textContent='inviato'">
+  <input name="q" placeholder="Scrivi qualcosa"> <button>Invia</button>
+  <div class="cf-turnstile" data-sitekey="1x00000000000000000000AA"></div>
+  <div class="g-recaptcha" data-sitekey="6LeIxAcTAAAAAJcZVRqyHh71UMIEGNQ_MXjiZKhI" data-size="invisible"></div>
+</form>
+<p id="out"></p>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+<script src="https://www.google.com/recaptcha/api.js" async defer></script>
+</body></html>

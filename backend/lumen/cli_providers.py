@@ -60,7 +60,7 @@ def find_bin(pid: str) -> str | None:
 
 
 # ---------------------------------------------------------------- modelli ed effort
-_CLAUDE_MODELS = [("", "Predefinito"), ("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
+_CLAUDE_MODELS = [("fable", "Fable"), ("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku")]
 _CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 _catalog_cache: dict[str, tuple[float, dict]] = {}
 
@@ -115,7 +115,7 @@ def _agy_catalog(binary: str) -> list[dict]:
 
 
 def catalog(pid: str, binary: str | None) -> list[dict]:
-    """Modelli selezionabili, ciascuno con i suoi livelli di effort. id '' = modello predefinito della CLI."""
+    """Modelli selezionabili, ciascuno con i suoi livelli di effort (id vuoto = modello predefinito della CLI)."""
     if pid == "claude":
         return [{"id": i, "label": lab, "efforts": _CLAUDE_EFFORTS, "default_effort": None}
                 for i, lab in _CLAUDE_MODELS]
@@ -148,7 +148,8 @@ PERMISSION_FLAGS = {
 
 
 async def stream_interactive_codex(prompt: str, model: str, session: str | None, cwd: Path,
-                                   effort: str, fresh_prompt: Callable[[], str], cancel: asyncio.Event) -> AsyncIterator[dict]:
+                                   effort: str, fresh_prompt: Callable[[], str], cancel: asyncio.Event,
+                                   memory: str | None = None) -> AsyncIterator[dict]:
     binary = find_bin("codex")
     if not binary:
         yield {"type": "error", "text": "Codex: CLI non installata."}
@@ -159,15 +160,62 @@ async def stream_interactive_codex(prompt: str, model: str, session: str | None,
     entry = next((item for item in available if item["id"] == model), None)
     if entry and effort not in entry["efforts"]:
         effort = ""
-    async with aclosing(codex_app_server.stream(binary, prompt, model, session, cwd, effort, fresh_prompt, cancel)) as events:
+    async with aclosing(codex_app_server.stream(binary, prompt, model, session, cwd, effort, fresh_prompt, cancel,
+                                                        memory_args("codex", memory))) as events:
         async for event in events:
             yield event
 
 
-def _cmd(pid: str, binary: str, model: str, effort: str, session: str | None, perm: str = "ask") -> list[str]:
+# Memoria: tutte le CLI usano i file di Lumen tramite il server MCP «lumen-memoria» e non la propria memoria
+# (auto-memory di Claude Code, memories di Codex). memory: "write" (chat), "read" (proposte in background) o None.
+MEMORY_SERVER = "lumen-memoria"
+
+
+def memory_server(mode: str) -> dict:
+    import sys
+    from .config import DATA_DIR
+    python = Path(sys.executable)
+    quiet = python.with_name("pythonw.exe")  # niente finestra di console per il processo figlio
+    if os.name == "nt" and quiet.is_file():
+        python = quiet
+    backend = Path(__file__).resolve().parent.parent
+    args = ["-m", "lumen.memory_mcp"] + (["--read-only"] if mode == "read" else [])
+    env = {"LUMEN_DATA": str(DATA_DIR), "PYTHONPATH": str(backend), "PYTHONIOENCODING": "utf-8"}
+    return {"command": str(python), "args": args, "env": env}
+
+
+def _toml(value: Any) -> str:
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{k} = {_toml(v)}" for k, v in value.items()) + "}"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def memory_args(pid: str, memory: str | None) -> list[str]:
+    server = memory_server(memory) if memory else None
+    if pid == "claude":
+        out = ["--settings", json.dumps({"autoMemoryEnabled": False})]
+        if server:
+            config = {"mcpServers": {MEMORY_SERVER: {"type": "stdio", **server}}}
+            out += ["--mcp-config", json.dumps(config, ensure_ascii=False), f"--allowedTools=mcp__{MEMORY_SERVER}"]
+        return out
+    if pid == "codex":
+        out = ["-c", "features.memories=false"]
+        if server:
+            key = "mcp_servers." + MEMORY_SERVER.replace("-", "_")
+            out += ["-c", f"{key}.command={_toml(server['command'])}", "-c", f"{key}.args={_toml(server['args'])}",
+                    "-c", f"{key}.env={_toml(server['env'])}", "-c", f'{key}.default_tools_approval_mode="approve"']
+        return out
+    if server:  # antigravity: impostazioni della sola sessione
+        return ["--settings", json.dumps({"mcpServers": {MEMORY_SERVER: server}}, ensure_ascii=False)]
+    return []
+
+
+def _cmd(pid: str, binary: str, model: str, effort: str, session: str | None, perm: str = "ask",
+         memory: str | None = None) -> list[str]:
     flags = PERMISSION_FLAGS.get(pid, {}).get("auto" if perm == "smart" else perm, [])
     if pid == "claude":
-        cmd = [binary, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", *flags]
+        cmd = [binary, "-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", *flags,
+               *memory_args(pid, memory)]
         if session:
             cmd += ["--resume", session]
         if model:
@@ -178,7 +226,7 @@ def _cmd(pid: str, binary: str, model: str, effort: str, session: str | None, pe
         cmd = [binary, "exec"]
         if session:
             cmd += ["resume", session]
-        cmd += ["--json", "--skip-git-repo-check", *flags]
+        cmd += ["--json", "--skip-git-repo-check", *flags, *memory_args(pid, memory)]
         if model:
             cmd += ["-m", model]
         if effort:
@@ -186,7 +234,7 @@ def _cmd(pid: str, binary: str, model: str, effort: str, session: str | None, pe
             cmd += ["-c", f"model_reasoning_effort={effort}"]
         cmd.append("-")
     else:  # antigravity: il prompt arriva da stdin come evento stream-json (niente -p, verrebbe ignorato)
-        cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json", *flags]
+        cmd = [binary, "--input-format", "stream-json", "--output-format", "stream-json", *flags, *memory_args(pid, memory)]
         if session:
             cmd += ["--conversation", session]
         if model:
@@ -198,7 +246,7 @@ def _cmd(pid: str, binary: str, model: str, effort: str, session: str | None, pe
 
 
 async def stream(pid: str, prompt: str, model: str, session: str | None, cwd: Path,
-                 effort: str = "", perm: str = "ask") -> AsyncIterator[dict[str, Any]]:
+                 effort: str = "", perm: str = "ask", memory: str | None = None) -> AsyncIterator[dict[str, Any]]:
     """Eventi: {type: token|reasoning|tool|session|error|done, ...}"""
     pid = ALIASES.get(pid, pid)
     binary = find_bin(pid)
@@ -215,7 +263,7 @@ async def stream(pid: str, prompt: str, model: str, session: str | None, cwd: Pa
             effort = ""
         if pid == "antigravity" and entry and entry["efforts"] and not effort:
             effort = entry["default_effort"] or entry["efforts"][-1]  # in agy lo slug include sempre il livello
-    cmd = _cmd(pid, binary, model, effort, session, perm)
+    cmd = _cmd(pid, binary, model, effort, session, perm, memory)
     if pid == "antigravity":
         # Chiudere stdin dopo l'unico messaggio fa terminare agy a fine turno
         payload = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n"

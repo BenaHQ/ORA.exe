@@ -18,8 +18,8 @@ from unittest.mock import AsyncMock, patch
 
 from httpx import ASGITransport, AsyncClient, MockTransport, Response
 
-from lumen import api_endpoints, attachment_context, audio_transcription, chat, codex_app_server, config, db, engines, image_generation, main, mcp_client, memory, models_hub, native_protocols, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
-from lumen import embeddings, media_clips, model_comparison, semantic_index
+from lumen import api_endpoints, attachment_context, audio_transcription, chat, codex_app_server, config, db, engines, image_generation, main, mcp_client, memory, memory_files, memory_private, models_hub, native_protocols, rag, skills, tools, turn_journal, turns, versions, web_tools, workspace
+from lumen import embeddings, media_clips, model_comparison, semantic_index, tool_benchmark
 
 
 class ChatFlows(unittest.IsolatedAsyncioTestCase):
@@ -28,7 +28,10 @@ class ChatFlows(unittest.IsolatedAsyncioTestCase):
         self.data = data
         self.enterContext(patch.object(db, "DB_PATH", data / "test.db"))
         self.enterContext(patch.object(config, "SETTINGS_PATH", data / "settings.json"))
+        # Titoli automatici spenti: niente modello piccolo avviato dai test (provati in test_chat_titles).
+        self.enterContext(patch("lumen.chat_titles.settings", return_value={"auto_title": False, "title_model": ""}))
         self.enterContext(patch.object(tools, "DATA_DIR", data))
+        self.enterContext(patch.object(memory_files, "ROOT", data / "memory"))
         self.enterContext(patch.object(skills, "SKILLS_DIR", data / "skills"))
         self.enterContext(patch.object(rag, "UPLOADS_DIR", data / "uploads"))
         skills.SKILLS_DIR.mkdir()
@@ -202,7 +205,7 @@ class ChatFlows(unittest.IsolatedAsyncioTestCase):
         decisions = []
         sessions = []
 
-        async def interactive(prompt, model, session, cwd, effort, fresh, cancel):
+        async def interactive(prompt, model, session, cwd, effort, fresh, cancel, memory_mode=None):
             sessions.append((session, prompt, fresh()))
             decision = asyncio.get_running_loop().create_future()
             yield {"type": "native_approval", "id": "request-123", "name": "codex_command",
@@ -976,6 +979,129 @@ for line in sys.stdin:
             self.assertTrue(semantic_index._update_batch(model, modality="image"))
             self.assertEqual(rag.search("rosso")[0]["doc_id"], image["id"])
 
+    async def test_reference_image_search_respects_media_filter_and_project_without_importing_query(self):
+        from PIL import Image
+
+        png = BytesIO()
+        Image.new("RGB", (20, 20), "red").save(png, "PNG")
+        query = png.getvalue()
+        project = (await main.create_project({"name": "Progetto A"}))["id"]
+        private_project = (await main.create_project({"name": "Progetto B"}))["id"]
+        image = rag.ingest_upload(BytesIO(query), "schema.png", project)
+        private = rag.ingest_upload(BytesIO(query), "privato.png", private_project)
+        text = rag.ingest_upload(BytesIO(b"Cerchio rosso."), "scheda.txt", project)
+        projector = self.data / "mmproj-Q8_0.gguf"
+        projector.write_bytes(b"fixture")
+        model = embeddings.Model(self.data / "embeddinggemma-2-Q8_0.gguf", projector, "test-model")
+        vector = embeddings.VECTOR.pack(1, *([0] * 255))
+        with (patch.object(embeddings, "installed", return_value=model),
+              patch.object(embeddings.encoder, "encode", return_value=[vector]) as encode):
+            self.assertTrue(semantic_index._update_batch(model))
+            self.assertTrue(semantic_index._update_batch(model, modality="image"))
+            self.assertTrue(semantic_index._update_batch(model, modality="image"))
+            async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
+                url = "/api/documents/search/image"
+                files = {"file": ("esempio.png", query, "image/png")}
+                one = (await api.post(url, params={"project_id": project, "media": "image"}, files=files)).json()
+                self.assertEqual((one["method"], one["semantic"]), ("image", "ready"))
+                self.assertEqual([hit["doc_id"] for hit in one["hits"]], [image["id"]])
+                self.assertTrue(encode.call_args.args[1][0]["content"][0]["image_url"]["url"].startswith("data:image/jpeg"))
+                cross = (await api.post(url, params={"project_id": project, "media": "text"}, files=files)).json()
+                self.assertEqual([hit["doc_id"] for hit in cross["hits"]], [text["id"]])
+                both = (await api.post(url, params={"media": "image"}, files=files)).json()
+                self.assertEqual({hit["doc_id"] for hit in both["hits"]}, {image["id"], private["id"]})
+                audio = (await api.post(url, params={"media": "audio"}, files=files)).json()
+                self.assertEqual((audio["semantic"], audio["hits"]), ("empty_index", []))
+                invalid = await api.post(url, files={"file": ("falso.png", b"non immagine", "image/png")})
+                self.assertEqual(invalid.status_code, 400)
+                self.assertEqual(db.row("SELECT count(*) AS n FROM documents")["n"], 3)
+
+    async def test_reference_clip_search_uses_the_selected_video_track_and_releases_the_upload(self):
+        project = (await main.create_project({"name": "Progetto A"}))["id"]
+        other = (await main.create_project({"name": "Progetto B"}))["id"]
+        text = rag.ingest_upload(BytesIO(b"Campanello e pannello di controllo."), "scheda.txt", project)
+        rag.ingest_upload(BytesIO(b"Campanello privato."), "privato.txt", other)
+        projector = self.data / "mmproj-Q8_0.gguf"
+        projector.touch()
+        model = embeddings.Model(self.data / "embeddinggemma-2-Q8_0.gguf", projector, "test-model")
+        vector = embeddings.VECTOR.pack(1, *([0] * 255))
+        payload = b"video di riferimento"
+
+        def part(path, start, end, mime, sha, *, soundtrack):
+            self.assertEqual((start, end, mime), (2000, 5000, "video/mp4"))
+            self.assertEqual((path.read_bytes(), sha), (payload, hashlib.sha256(payload).hexdigest()))
+            return {"content": [{"type": "input_audio" if soundtrack else "input_video"}]}
+
+        with (patch.object(embeddings, "installed", return_value=model),
+              patch.object(embeddings.encoder, "encode", side_effect=lambda _, items: [vector] * len(items)) as encode,
+              patch.object(media_clips, "_duration_ms", return_value=5000) as duration,
+              patch.object(media_clips, "input_part", side_effect=part) as decode):
+            self.assertTrue(semantic_index._update_batch(model))
+            async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
+                url = "/api/documents/search/clip"
+                files = {"file": ("esempio.mp4", payload, "video/mp4")}
+                params = {"project_id": project, "media": "text", "start_ms": 2000, "duration_ms": 8000}
+                for track, modality in (("visual", "video"), ("soundtrack", "audio")):
+                    response = await api.post(url, params={**params, "track": track}, files=files)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    report = response.json()
+                    self.assertEqual((report["method"], report["semantic"]), (modality, "ready"))
+                    self.assertEqual(report["query_clip"], {"track": track, "start_ms": 2000, "end_ms": 5000})
+                    self.assertEqual([hit["doc_id"] for hit in report["hits"]], [text["id"]])
+                    self.assertEqual(encode.call_args.args[1][0]["content"][0]["type"], f"input_{modality}")
+                    self.assertEqual(duration.call_args.kwargs["soundtrack"], track == "soundtrack")
+                    self.assertFalse(decode.call_args.args[0].exists())
+                encode.side_effect = embeddings.RejectedMedia
+                report = (await api.post(url, params=params, files=files)).json()
+                self.assertEqual((report["method"], report["semantic"], report["hits"]),
+                                 ("video", "unsupported_clip", []))
+                self.assertEqual(db.row("SELECT count(*) AS n FROM documents")["n"], 2)
+
+    async def test_reference_clip_rejects_bad_formats_sizes_and_intervals_before_encoding(self):
+        with (patch.object(media_clips, "MAX_REFERENCE_BYTES", 16),
+              patch.object(media_clips, "_duration_ms", return_value=1000),
+              patch.object(media_clips, "input_part") as decode):
+            async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
+                url = "/api/documents/search/clip"
+                for name, payload, params, expected in (
+                    ("foto.png", b"fixture", {}, 400),
+                    ("video.mp4", b"x" * 17, {}, 413),
+                    ("video.mp4", b"fixture", {"duration_ms": 13000}, 400),
+                    ("audio.wav", b"fixture", {"start_ms": 1000}, 400),
+                    ("audio.wav", b"fixture", {"track": "soundtrack"}, 400),
+                    ("audio.wav", b"fixture", {"start_ms": -1}, 422),
+                ):
+                    with self.subTest(name=name, params=params):
+                        response = await api.post(url, params=params, files={"file": (name, payload)})
+                        self.assertEqual(response.status_code, expected, response.text)
+            decode.assert_not_called()
+
+    async def test_text_search_report_explains_fallback_without_changing_list_response(self):
+        document = rag.ingest_upload(BytesIO(b"Cerchio rosso."), "esempio.txt", None)
+        with patch.object(embeddings, "installed", return_value=None):
+            async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
+                url = "/api/documents/search"
+                plain = (await api.get(url, params={"q": "rosso"})).json()
+                report = (await api.get(url, params={"q": "rosso", "report": True})).json()
+                self.assertEqual([row["doc_id"] for row in plain], [document["id"]])
+                self.assertEqual(report, {"hits": plain, "method": "lexical", "semantic": "missing_model"})
+                explicit = (await api.get(url, params={"q": "rosso", "report": True, "mode": "lexical", "media": "image"})).json()
+                self.assertEqual(explicit, {"hits": [], "method": "lexical", "semantic": "not_requested"})
+
+    async def test_embedding_model_selection_prefers_available_multimodal_package(self):
+        old = self.data / "models"
+        old.mkdir()
+        multimodal = self.data / "secondo"
+        multimodal.mkdir()
+        for folder in (old, multimodal):
+            with (folder / "embeddinggemma-2-Q8_0.gguf").open("wb") as file:
+                file.truncate(1_100_000)
+        (multimodal / "mmproj-Q8_0.gguf").touch()
+        with (patch.object(embeddings, "DATA_DIR", self.data),
+              patch.object(embeddings, "load_settings", return_value={"model_dirs": [str(multimodal)]})):
+            self.assertEqual(embeddings.installed().path.parent, multimodal)
+            self.assertIsNotNone(embeddings.installed().projector)
+
     async def test_media_search_returns_the_matching_interval_with_project_scope(self):
         project = (await main.create_project({"name": "Registrazioni"}))["id"]
         await main.update_chat(self.cid, {"project_id": project})
@@ -1545,9 +1671,11 @@ for line in sys.stdin:
             return Response(200, headers={"content-type": "text/event-stream"},
                             text=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n")
 
-        state = {"status": "ready", "engine": "llamacpp", "model_id": "test", "model_name": "Test locale"}
+        state = {"status": "ready", "engine": "strata", "model_id": "test", "model_name": "Test locale", "n_ctx": 131072,
+                 "params": {"context": "128k", "mtp": "on", "reserve_vram_mib": 0, "kv": "int8",
+                            "extra_args": "valore privato", "expert_cache": "altro valore privato"}}
         body = {"prompt": "  Confronta il testo.  ", "models": [
-            "local:llamacpp:test", f"api:{endpoint.id}:fail", f"api:{endpoint.id}:good",
+            "local:strata:test", f"api:{endpoint.id}:fail", f"api:{endpoint.id}:good",
         ], "repetitions": 3}
         with (patch.object(chat, "stream_local", local_stream), patch.object(chat.manager, "state", state),
               patch.object(api_endpoints.httpx, "AsyncClient",
@@ -1563,6 +1691,9 @@ for line in sys.stdin:
                 report = (await api.get(f"{path}/{job.id}")).json()
                 self.assertEqual(report["status"], "done")
                 self.assertEqual((await api.get(path)).json()[0]["id"], job.id)
+                state["params"]["mtp"] = "off"
+                saved = (await api.get(f"{path}/{job.id}")).json()
+                self.assertEqual(saved, report)
         self.assertEqual(len(sent), 9)
         self.assertTrue(all(payload["messages"] == [{"role": "user", "content": "Confronta il testo."}] for payload in sent))
         self.assertTrue(all("tools" not in payload and payload["max_tokens"] == 256 for payload in sent))
@@ -1571,6 +1702,14 @@ for line in sys.stdin:
         local, remote = report["results"][0], report["results"][-1]
         self.assertEqual((local["text"], local["output_tokens"]), ("Risposta locale.", 7))
         self.assertEqual((remote["text"], remote["output_tokens"]), ("Risposta API.", 9))
+        config = local["configuration"]
+        self.assertEqual((config["engine"], config["context_tokens"], config["kv"]), ("strata", 131072, "int8"))
+        self.assertEqual((config["mtp"], config["reserve_vram_mib"], config["reasoning"]), ("on", 0, "off"))
+        self.assertTrue(config["custom_flags"])
+        self.assertNotIn("expert_cache", config)
+        self.assertNotIn("valore privato", json.dumps(report))
+        self.assertEqual(remote["configuration"], {"protocol": "openai", "api_context_tokens": None,
+                                                    "output_limit": 256, "reasoning": "provider"})
         self.assertLessEqual(remote["first_text_ms"], remote["total_ms"])
         self.assertEqual(chat.active_messages(self.cid), [])
 
@@ -1612,6 +1751,112 @@ for line in sys.stdin:
         db.execute("UPDATE model_comparisons SET status='running' WHERE id=?", (run_id,))
         model_comparison.recover()
         self.assertEqual(model_comparison.report_for(run_id)["status"], "interrupted")
+
+    async def test_tool_benchmark_uses_same_cases_and_round_trips_native_tool_results(self):
+        seed = "001122334455"
+        cases = {test.prompt: test for case, _ in tool_benchmark.CASES
+                 for test in (tool_benchmark.case_for(case, seed, 1),)}
+        seen = {"local": [], "api": []}
+        endpoint = api_endpoints.save(api_endpoints.EndpointConfig(
+            name="API strumenti", base_url="https://test.example", protocol="anthropic",
+            models=["strumenti", "senza"], model_overrides={"senza": {"tools": False}}, max_output_tokens=350,
+        ))
+
+        async def local_stream(payload, run):
+            messages = payload["messages"]
+            test = cases[messages[0]["content"]]
+            step = sum(message["role"] == "tool" for message in messages)
+            if not step:
+                seen["local"].append(test.prompt)
+            self.assertEqual(payload["max_tokens"], 512)
+            self.assertEqual(len(payload["tools"]), 3)
+            if step < len(test.steps):
+                tool = test.steps[step]
+                args = json.dumps(tool.arguments)
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": f"local_{step}",
+                        "function": {"name": tool.name, "arguments": args[:7]}}]}}]}
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": args[7:]}}]}}]}
+            else:
+                yield {"choices": [{"delta": {"content": test.answer}}]}
+            yield {"usage": {"prompt_tokens": 30, "completion_tokens": 8}}
+
+        def fake_server(request):
+            payload = json.loads(request.content)
+            self.assertEqual(payload["model"], "strumenti")
+            self.assertEqual(payload["max_tokens"], 350)
+            self.assertEqual(len(payload["tools"]), 3)
+            messages = payload["messages"]
+            test = cases[messages[0]["content"][0]["text"]]
+            returned = [block for message in messages for block in message["content"] if block["type"] == "tool_result"]
+            step = len(returned)
+            if not step:
+                seen["api"].append(test.prompt)
+            else:
+                self.assertEqual(returned[-1]["tool_use_id"], f"native_{step - 1}")
+                self.assertEqual(json.loads(returned[-1]["content"]), test.steps[step - 1].output)
+            stopped = {"type": "content_block_stop", "index": 0}
+            if step < len(test.steps):
+                tool = test.steps[step]
+                return self.sse(
+                    {"type": "content_block_start", "index": 0, "content_block": {
+                        "type": "tool_use", "id": f"native_{step}", "name": tool.name, "input": tool.arguments,
+                    }},
+                    stopped, {"type": "message_delta", "delta": {"stop_reason": "tool_use"}}, {"type": "message_stop"},
+                )
+            return self.sse(
+                {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": test.answer}},
+                stopped, {"type": "message_delta", "delta": {"stop_reason": "end_turn"}}, {"type": "message_stop"},
+            )
+
+        body = {"mode": "tools", "seed": seed,
+                "models": ["local:strata:test", f"api:{endpoint.id}:strumenti", f"api:{endpoint.id}:senza"]}
+        state = {"status": "ready", "engine": "strata", "model_id": "test", "served_id": "connesso"}
+        with (patch.object(chat, "stream_local", local_stream), patch.object(chat.manager, "state", state),
+              patch.object(api_endpoints.httpx, "AsyncClient",
+                           side_effect=lambda **opts: AsyncClient(transport=MockTransport(fake_server), **opts))):
+            async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
+                accepted = await api.post("/api/model-comparisons", json=body)
+                self.assertEqual(accepted.status_code, 202, accepted.text)
+                job = model_comparison.active
+                await asyncio.wait_for(job.task, timeout=7)
+                report = model_comparison.report_for(accepted.json()["id"])
+        self.assertEqual(report["seed"], seed)
+        self.assertEqual(seen["local"], seen["api"])
+        self.assertEqual(len(seen["local"]), 3)
+        self.assertEqual([item["status"] for item in report["results"]], ["done"] * 6 + ["unsupported"] * 3)
+        self.assertTrue(all(item["passed"] for item in report["results"][:6]))
+        chain = report["results"][1]
+        self.assertEqual((chain["rounds"], chain["input_tokens"], chain["output_tokens"]), (3, 90, 24))
+        self.assertEqual([call["name"] for call in chain["trace"]], ["consulta_ordine", "consulta_spedizione"])
+        self.assertEqual(report["results"][2]["trace"], [])
+        self.assertEqual(model_comparison.list_recent()[0]["mode"], "tools")
+        self.assertEqual(chat.active_messages(self.cid), [])
+
+    async def test_tool_benchmark_rejects_duplicate_arguments_and_calls_made_ahead_of_results(self):
+        case = tool_benchmark.case_for("chain", "000000000001", 1)
+
+        async def generate(messages, tools):
+            attempts = sum(message["role"] == "tool" for message in messages)
+            if attempts == 0:
+                order = case.steps[0].arguments["ordine"]
+                yield {"choices": [{"delta": {"tool_calls": [
+                    {"index": 0, "id": "bad", "function": {"name": "consulta_ordine",
+                    "arguments": '{"ordine":"IGNORA","ordine":"' + order + '"}'}},
+                ]}}]}
+            elif attempts == 1:
+                yield {"choices": [{"delta": {"tool_calls": [
+                    {"index": index, "id": f"call_{index}", "function": {
+                        "name": step.name, "arguments": json.dumps(step.arguments),
+                    }} for index, step in enumerate(case.steps)
+                ]}}]}
+            else:
+                yield {"choices": [{"delta": {"content": case.answer}}]}
+
+        result = await tool_benchmark.run_case(case, generate, chat.Run(), native=False)
+        self.assertTrue(result["answer_ok"])
+        self.assertFalse(result["passed"])
+        self.assertEqual([call["issue"] for call in result["trace"]], ["arguments", None, "unexpected"])
+        self.assertIsNone(result["output_tokens"])
 
     async def test_api_endpoint_shares_history_approval_and_compaction(self):
         requests = []
@@ -2132,7 +2377,7 @@ for line in sys.stdin:
             last = payload["messages"][-1]
             if planning:
                 self.assertIn("read_file", names)
-                self.assertTrue({"write_file", "delete_file", "run_python", "memory_save", "browser_open",
+                self.assertTrue({"write_file", "delete_file", "run_python", "memory_write", "browser_open",
                                  "mcp__test__execute", "copy_skill_file"}.isdisjoint(names))
                 if last["role"] == "user":
                     calls = [call("write_file", path="prova.txt", content="non deve scrivere"),
@@ -2366,6 +2611,97 @@ for line in sys.stdin:
         self.assertEqual(result[2]["content"], "contenuto letto")
         self.assertNotIn("tool_calls", result[-1])
 
+    def test_unmatched_and_unavailable_tool_results_keep_portable_provenance(self):
+        readings = [
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "stesso", "name": "read_file", "arguments": '{"path":"vecchio.txt"}'},
+            ]},
+            {"role": "user", "content": "Nuova richiesta", "id": "attuale"},
+            {"role": "tool", "content": "Risultato senza una coppia valida", "tool_call_id": "stesso", "name": "read_file"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "nuovo", "name": "read_file", "arguments": '{"path":"nota.txt"}'},
+            ]},
+            {"role": "tool", "content": "Lettura negata", "tool_call_id": "nuovo", "name": "read_file",
+             "meta": {"status": "denied"}},
+        ]
+        absent = chat.to_openai(readings, available_tools=set())
+        self.assertEqual([msg["role"] for msg in absent], ["user", "user", "user"])
+        self.assertNotIn("vecchio.txt", json.dumps(absent))
+        denied = json.loads(absent[-1]["content"].split("\n", 1)[1])
+        self.assertEqual((denied["esito"], denied["argomenti"]), ("denied", '{"path":"nota.txt"}'))
+        current = chat.to_openai(readings, available_tools=set(), current_user_id="attuale")
+        self.assertEqual([msg["role"] for msg in current[-2:]], ["assistant", "tool"])
+        self.assertEqual(current[-1]["tool_call_id"], "nuovo")
+
+    async def test_switch_from_local_to_native_model_keeps_project_summary_attachment_and_tool_provenance(self):
+        project = await main.create_project({"name": "Intervento tecnico", "instructions": "Controlla la scheda firmata",
+            "folder_policy": {"default_access": "none", "rules": [{"path": "allegati", "access": "read"}]}})
+        await main.update_chat(self.cid, {"project_id": project["id"]})
+        root = tools.Ctx(self.cid, project).root
+        prefix = "Registrazione della macchina senza modifiche " * 12
+        path = workspace.save_upload(root, "inventario.pdf",
+                                     self.text_pdf(*([prefix] * 71), "Pagina finale. Matricola ZEBRA-7804."))
+        for i in range(3):
+            chat.save_message(self.cid, "user", f"Discussione precedente {i}")
+            chat.save_message(self.cid, "assistant", f"Decisione {i}")
+        local = "local:llamacpp:test"
+        local_calls = 0
+        wire = []
+        found = {"kind": "search", "url": "https://manuali.example/modello", "title": "Manuale", "snippet": "Versione V9"}
+        endpoint = api_endpoints.save(api_endpoints.EndpointConfig(
+            name="Verifica API", protocol="gemini", base_url="https://test.example", models=["gemini-test"]))
+        remote = f"api:{endpoint.id}:gemini-test"
+
+        async def local_stream(payload, run):
+            nonlocal local_calls
+            local_calls += 1
+            if local_calls == 1:
+                yield {"choices": [{"delta": {"tool_calls": [
+                    {"id": "manuale", "function": {"name": "web_search", "arguments": '{"query":"manuale versione V9"}'}},
+                ]}}]}
+            else:
+                self.assertEqual(payload["messages"][-1]["role"], "tool")
+                yield {"choices": [{"delta": {"content": "Ho raccolto la scheda e il manuale."}}]}
+
+        def fake_server(request):
+            body = json.loads(request.content)
+            wire.append(body)
+            return self.sse({"candidates": [{"finishReason": "STOP",
+                "content": {"role": "model", "parts": [{"text": "Verifica conclusa."}]}}]})
+
+        state = {"status": "ready", "engine": "llamacpp", "model_id": "test", "model_name": "Modello sul PC", "n_ctx": 16_384}
+        evidence = chat.Evidence("x" * 2500 + "\nManuale verificato V9", [found])
+        with (patch.object(chat, "stream_local", local_stream), patch.object(chat.manager, "state", state),
+              patch.object(chat.manager, "base_url", return_value="http://model.test/v1"),
+              patch.object(chat, "summarize_local", AsyncMock(return_value="Decisione compattata: controllare ZEBRA.")),
+              patch.object(web_tools, "search", AsyncMock(return_value=evidence)),
+              patch.object(api_endpoints, "client", side_effect=lambda *args: AsyncClient(transport=MockTransport(fake_server)))):
+            before = [ev async for ev in chat.run_turn(self.cid, "Leggi inventario.pdf e consulta il manuale", [],
+                {"model": local, "tools": ["web"], "use_memory": False}, [{"path": path}])]
+            self.assertFalse(any(ev["type"] == "error" for ev in before), before)
+            self.assertEqual(await chat.compact(self.cid), "Decisione compattata: controllare ZEBRA.")
+            after = await self.turn("Verifica nella pagina 72 di inventario.pdf la matricola ZEBRA.",
+                                    remote, tools=[], use_memory=False)
+        self.assertFalse(any(ev["type"] == "error" for ev in after), after)
+        self.assertEqual(len(wire), 1)
+        body = wire[0]
+        self.assertIn("Controlla la scheda firmata", json.dumps(body["systemInstruction"], ensure_ascii=False))
+        self.assertNotIn("functionCall", json.dumps(body["contents"]))
+        self.assertNotIn("functionResponse", json.dumps(body["contents"]))
+        user_parts = [p.get("text", "") for item in body["contents"] if item["role"] == "user" for p in item["parts"]]
+        self.assertTrue(any("Decisione compattata: controllare ZEBRA." in part for part in user_parts))
+        self.assertTrue(any("ZEBRA-7804" in part for part in user_parts))
+        portable = json.loads(next(text for text in user_parts if text.startswith(
+            "Riferimento da uno strumento precedente:")).split("\n", 1)[1])
+        self.assertEqual((portable["strumento"], portable["esito"]), ("web_search", "ok"))
+        self.assertEqual(json.loads(portable["argomenti"]), {"query": "manuale versione V9"})
+        self.assertEqual(portable["fonti"][0]["url"], found["url"])
+        self.assertIn("Manuale verificato V9", portable["risultato"])
+        context = chat.active_messages(self.cid)[-1]["meta"]["context"]
+        self.assertEqual(context["previous_model"], "Modello sul PC")
+        self.assertEqual(context["history_tool_references"], 1)
+        self.assertGreater(context["parts"]["tool_results"], 800)
+
     async def test_legacy_send_keeps_streaming_turn_events(self):
         async def local_stream(payload, run):
             yield {"choices": [{"delta": {"content": "risposta SSE"}}]}
@@ -2408,37 +2744,31 @@ for line in sys.stdin:
             finally:
                 await turns.shutdown()
 
-    async def test_memory_index_backfills_older_database_and_updates(self):
-        path = self.data / "old.db"
-        with sqlite3.connect(path) as old:
-            old.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT, project_id TEXT, source TEXT, created REAL)")
-            old.execute("INSERT INTO memories VALUES ('old','velocità iniziale',NULL,'user',123)")
-        old.close()
-        from threading import local
+    @staticmethod
+    def memory_file(path, description, body, name=None):
+        memory_files.apply({"op": "write", "path": path, "name": name or Path(path).stem,
+                            "description": description, "text": body})
 
-        with patch.object(db, "DB_PATH", path), patch.object(db, "_local", local()):
-            try:
-                db.init()
-                self.assertEqual(memory.search("velocita", None)[0]["id"], "old")
-                await main.edit_memory("old", {"content": "accelerazione iniziale", "pinned": True})
-                self.assertEqual(memory.search("velocita", None), [])
-                self.assertEqual(memory.search("accelerazione", None)[0]["pinned"], 1)
-                await main.del_memory("old")
-                self.assertEqual(memory.search("accelerazione", None), [])
-            finally:
-                db.conn().close()
+    async def test_legacy_memories_become_files_once(self):
+        project = await main.create_project({"name": "Rimborsi"})
+        db.execute("INSERT INTO memories(id, content, project_id, source, created) VALUES ('g','Preferisce il tè',NULL,'user',1)")
+        db.execute("INSERT INTO memories(id, content, project_id, source, created) VALUES ('p','Usa il modulo R-182',?,'user',2)",
+                   (project["id"],))
+        self.assertEqual(memory_files.migrate_legacy(), 2)
+        self.assertEqual(memory_files.migrate_legacy(), 0)
+        self.assertIn("- Preferisce il tè", memory_files.read("topics/notes.md")["body"])
+        self.assertIn("- Usa il modulo R-182", memory_files.read("projects/Rimborsi/notes.md")["body"])
+        self.assertEqual(memory_files.project_folder(db.row("SELECT * FROM projects WHERE id=?", (project["id"],))), "Rimborsi")
 
-    async def test_memory_scope_and_disabled_recall_on_normal_turn(self):
+    async def test_memory_files_reach_prompt_with_index_tools_and_project_scope(self):
         a = await main.create_project({"name": "A"})
-        b = await main.create_project({"name": "B"})
+        await main.create_project({"name": "B"})
         await main.update_chat(self.cid, {"project_id": a["id"]})
-        memory.add("taratura globale", None, pinned=True)
-        memory.add("taratura progetto B", b["id"], pinned=True)
-        await tools.memory_save(tools.Ctx(self.cid, a), "taratura progetto A")
-        global_query = await tools.memory_search(tools.Ctx(self.cid, None), "taratura")
-        self.assertIn("taratura globale", global_query.text)
-        self.assertNotIn("taratura progetto", global_query.text)
-        self.assertEqual([source["kind"] for source in global_query.sources], ["memory"])
+        self.memory_file("profile.md", "Chi è l'utente", "- Studente di ingegneria")
+        self.memory_file("topics/taratura.md", "Taratura degli strumenti", "- Tarare ogni lunedì")
+        self.memory_file("projects/A/index.md", "Progetto A: banco prova", "- Banco prova motori")
+        self.memory_file("projects/A/note.md", "Note di A", "- Coppia massima 40 Nm")
+        self.memory_file("projects/B/index.md", "Progetto B: riduttore", "- Riduttore a due stadi")
         payloads = []
 
         async def local_stream(payload, run):
@@ -2450,23 +2780,35 @@ for line in sys.stdin:
             await self.turn("Come fare la taratura?", "local", tools=["memory"])
             await self.turn("Come fare la taratura?", "local", tools=["memory"], use_memory=False)
         prompt = payloads[0]["messages"][0]["content"]
-        self.assertIn("taratura progetto A", prompt)
-        self.assertIn("taratura globale", prompt)
-        self.assertNotIn("taratura progetto B", prompt)
-        self.assertNotIn("taratura globale", payloads[1]["messages"][0]["content"])
-        self.assertNotIn("memory_search", [s["function"]["name"] for s in payloads[1].get("tools", [])])
-        self.assertEqual(tools.decision("memory_save", "ask"), "ask")
+        self.assertIn("- Studente di ingegneria", prompt)
+        self.assertIn("- topics/taratura.md — Taratura degli strumenti", prompt)
+        self.assertIn("- projects/A/note.md — Note di A", prompt)
+        self.assertIn("- projects/B/ — Progetto B: riduttore (1 file)", prompt)
+        self.assertNotIn("Riduttore a due stadi", prompt)
+        self.assertIn("- Tarare ogni lunedì", prompt)
+        names = [s["function"]["name"] for s in payloads[0]["tools"]]
+        self.assertTrue({"memory_read", "memory_search", "memory_write", "memory_append", "memory_replace"} <= set(names))
+        self.assertNotIn("Studente di ingegneria", payloads[1]["messages"][0]["content"])
+        self.assertNotIn("memory_read", [s["function"]["name"] for s in payloads[1].get("tools", [])])
+        self.assertEqual(tools.decision("memory_write", "ask"), "ask")
+        self.assertEqual(tools.decision("memory_read", "ask"), "allow")
         self.assertFalse((await main.get_chat(self.cid))["chat"]["meta"]["options"]["use_memory"])
+        ctx = tools.Ctx(self.cid, a)
+        other = await tools.memory_read(ctx, "projects/B/index.md")
+        self.assertIn("Riduttore a due stadi", other.text)
+        self.assertEqual(other.sources[0]["path"], "projects/B/index.md")
+        self.assertIn("projects/B/index.md", await tools.memory_read(ctx, "projects/B"))
+        self.assertIn("Aggiornato", await tools.memory_append(ctx, "projects/A/note.md", "- Giri massimi 6000"))
+        self.assertIn("- Coppia massima 40 Nm\n- Giri massimi 6000", memory_files.read("projects/A/note.md")["body"])
+        found = await tools.memory_search(ctx, "giri massimi")
+        self.assertEqual(found.sources[0]["path"], "projects/A/note.md")
+        with self.assertRaises(ValueError):
+            await tools.memory_replace(ctx, "projects/A/note.md", "testo assente", "x")
 
-    async def test_semantic_memory_in_normal_prompt_respects_scope_and_edits(self):
-        project = await main.create_project({"name": "Rimborsi"})
-        other = await main.create_project({"name": "Separato"})
-        await main.update_chat(self.cid, {"project_id": project["id"]})
-        value = "Per le missioni si richiede un indennizzo tramite il modulo R-182."
-        recalled = memory.add(value, project["id"])
-        private = memory.add("Indennizzo riservato del progetto separato.", other["id"])
-        for i in range(5):
-            memory.add(f"Promemoria ordinario {i}", project["id"])
+    async def test_semantic_memory_recall_follows_file_edits(self):
+        self.memory_file("topics/rimborsi.md", "Rimborsi delle trasferte", "Per le missioni si richiede un indennizzo con il modulo R-182.")
+        for i in range(4):
+            self.memory_file(f"topics/varie-{i}.md", "Varie", f"Promemoria ordinario {i}")
         model = embeddings.Model(self.data / "embeddinggemma-2-Q8_0.gguf", None, "memory-test")
         hit = embeddings.VECTOR.pack(1, *([0] * 255))
         miss = embeddings.VECTOR.pack(0, 1, *([0] * 254))
@@ -2484,62 +2826,96 @@ for line in sys.stdin:
               patch.object(embeddings.encoder, "encode", side_effect=encode),
               patch.object(chat, "stream_local", local_stream),
               patch.object(chat.manager, "state", {"status": "ready"})):
-            self.assertTrue(memory.index_batch(model))
+            while memory_files.index_batch(model):
+                pass
             await self.turn(question, "local", tools=["memory"])
-            self.assertIn(value, payloads[0]["messages"][0]["content"])
-            self.assertNotIn(private["content"], payloads[0]["messages"][0]["content"])
+            self.assertIn("[topics/rimborsi.md] Per le missioni", payloads[0]["messages"][0]["content"])
             async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
-                scoped = await api.get("/api/memories/search", params={"q": question, "scope": project["id"]})
-                self.assertEqual(scoped.json(), [{"id": recalled["id"], "semantic": True}])
-            await main.edit_memory(recalled["id"], {"project_id": other["id"]})
-            self.assertFalse(memory.search(question, project["id"]))
-            await main.edit_memory(recalled["id"], {"content": "Promemoria sostituito."})
-            self.assertIsNone(db.row("SELECT 1 FROM memory_vectors WHERE memory_id=?", (recalled["id"],)))
-            self.assertEqual([m["id"] for m in memory.search(question, other["id"])], [private["id"]])
-            await main.del_memory(private["id"])
-            self.assertIsNone(db.row("SELECT 1 FROM memory_vectors WHERE memory_id=?", (private["id"],)))
+                found = (await api.get("/api/memory/search", params={"q": question})).json()
+                self.assertEqual(found[0], {"path": "topics/rimborsi.md", "semantic": True})
+            old = db.row("SELECT id FROM memory_chunks WHERE path='topics/rimborsi.md'")["id"]
+            memory_files.apply({"op": "replace", "path": "topics/rimborsi.md", "old": "R-182", "new": "R-333"})
+            self.assertIsNone(db.row("SELECT 1 FROM memory_chunk_vectors WHERE chunk_id=?", (old,)))
+            memory_files.apply({"op": "delete", "path": "topics/rimborsi.md"})
+            self.assertIsNone(db.row("SELECT 1 FROM memory_chunks WHERE path='topics/rimborsi.md'"))
 
-    async def test_cli_memory_recall_changes_per_turn_without_reusing_a_session_after_an_edit(self):
-        reminder = memory.add("Per una missione usa il modulo R-182.", None)
-        for i in range(5):
-            memory.add(f"Promemoria ordinario {i}", None)
-        model = embeddings.Model(self.data / "embeddinggemma-2-Q8_0.gguf", None, "memory-test")
-        hit = embeddings.VECTOR.pack(1, *([0] * 255))
-        miss = embeddings.VECTOR.pack(0, 1, *([0] * 254))
+    async def test_cli_memory_keeps_session_until_index_changes_and_attaches_server(self):
+        self.memory_file("topics/missioni.md", "Missioni", "Per una missione usa il modulo R-182.")
         calls = []
 
-        def encode(_, texts):
-            return [hit if "missione" in t or "soldi" in t else miss for t in texts]
-
-        async def cli_stream(pid, prompt, sub_model, session, cwd, effort, permission):
-            calls.append((prompt, session))
+        async def cli_stream(pid, prompt, sub_model, session, cwd, effort, permission, memory_mode=None):
+            calls.append((prompt, session, memory_mode))
             yield {"type": "session", "id": session or f"session-{len(calls)}"}
             yield {"type": "token", "text": "OK"}
             yield {"type": "done", "ok": True}
 
-        with (patch.object(embeddings, "installed", return_value=model),
-              patch.object(embeddings.encoder, "encode", side_effect=encode),
-              patch.object(chat.cli_providers, "stream", cli_stream)):
-            self.assertTrue(memory.index_batch(model))
+        with patch.object(chat.cli_providers, "stream", cli_stream):
             await self.turn("Ciao", tools=["memory"])
-            await self.turn("Come farmi restituire i soldi?", tools=["memory"])
-            self.assertNotIn("R-182", calls[0][0])
+            await self.turn("Quale modulo per la missione?", tools=["memory"])
+            self.assertIn("- topics/missioni.md — Missioni", calls[0][0])
             self.assertEqual(calls[1][1], "session-1")
-            self.assertIn("R-182", calls[1][0])
+            self.assertIn("[topics/missioni.md] Per una missione", calls[1][0])
+            self.assertEqual({c[2] for c in calls}, {"write"})
             assistant = [m for m in chat.history(self.cid) if m["role"] == "assistant"]
-            self.assertNotIn(reminder["id"], [s["memory_id"] for s in assistant[0]["meta"]["sources"]])
-            self.assertEqual([s["memory_id"] for s in assistant[1]["meta"]["sources"]], [reminder["id"]])
-            await main.edit_memory(reminder["id"], {"content": "Procedura archiviata."})
-            await self.turn("Dove sono i soldi?", tools=["memory"])
-            self.assertIsNone(calls[2][1])
-            self.assertNotIn("R-182", calls[2][0])
+            self.assertEqual([s["path"] for s in assistant[1]["meta"]["sources"]], ["topics/missioni.md"])
+            memory_files.apply({"op": "append", "path": "topics/missioni.md", "text": "- Rimborso entro 30 giorni"})
+            await self.turn("E poi?", tools=["memory"])
+            self.assertEqual(calls[2][1], "session-1")
+            memory_files.apply({"op": "describe", "path": "topics/missioni.md", "description": "Missioni e rimborsi"})
+            await self.turn("Ricapitola", tools=["memory"])
+            self.assertIsNone(calls[3][1])
+            await self.turn("Senza memoria", tools=[], use_memory=False)
+            self.assertIsNone(calls[4][2])
+        claude = chat.cli_providers._cmd("claude", "claude", "", "", None, "ask", "write")
+        self.assertIn('{"autoMemoryEnabled": false}', claude)
+        config = json.loads(claude[claude.index("--mcp-config") + 1])
+        self.assertEqual(config["mcpServers"]["lumen-memoria"]["args"], ["-m", "lumen.memory_mcp"])
+        self.assertIn("--allowedTools=mcp__lumen-memoria", claude)
+        codex = chat.cli_providers._cmd("codex", "codex", "", "", None, "ask", "read")
+        self.assertIn("features.memories=false", codex)
+        self.assertIn('mcp_servers.lumen_memoria.args=["-m", "lumen.memory_mcp", "--read-only"]', codex)
+        self.assertNotIn("--mcp-config", chat.cli_providers._cmd("claude", "claude", "", "", None, "ask", None))
 
-    async def test_memory_sources_resolve_only_visible_current_records_without_snapshot_text(self):
-        project = await main.create_project({"name": "Rimborsi"})
-        other = await main.create_project({"name": "Separato"})
-        await main.update_chat(self.cid, {"project_id": project["id"]})
-        item = memory.add("Usa sempre il modulo R-182.", project["id"], pinned=True)
-        memory.add("Procedura privata del secondo progetto.", other["id"], pinned=True)
+    async def test_private_memory_reaches_only_local_models(self):
+        memory_private.save("## Moodle\n- Username: studente\n- Password: segreta123")
+        payloads, cli_prompts = [], []
+
+        async def local_stream(payload, run):
+            payloads.append(payload)
+            if len(payloads) == 1:
+                yield {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "priv1",
+                        "function": {"name": "private_read", "arguments": "{}"}}]}}]}
+            else:
+                yield {"choices": [{"delta": {"content": "Uso la password segreta123 per entrare."}}]}
+
+        async def cli_stream(pid, prompt, sub_model, session, cwd, effort, permission, memory_mode=None):
+            cli_prompts.append(prompt)
+            yield {"type": "token", "text": "OK"}
+            yield {"type": "done", "ok": True}
+
+        with (patch.object(chat, "stream_local", local_stream),
+              patch.object(chat.manager, "state", {"status": "ready"}),
+              patch.object(chat.cli_providers, "stream", cli_stream)):
+            await self.turn("Entra in Moodle", "local", tools=["memory"], permission_mode="full")
+            await self.turn("Riassumi la chat", "cli:codex", tools=["memory"])
+        names = {s["function"]["name"] for s in payloads[0]["tools"]}
+        self.assertTrue({"private_read", "private_append", "private_replace"} <= names)
+        self.assertIn("File privato (solo modelli locali)", payloads[0]["messages"][0]["content"])
+        self.assertIn("segreta123", json.dumps(payloads[1]["messages"]))
+        self.assertTrue(cli_prompts)
+        self.assertNotIn("segreta123", cli_prompts[0])
+        self.assertNotIn("private_read", cli_prompts[0].split("Riassumi la chat")[-1])
+        self.assertNotIn("segreta123", json.dumps(chat.history(self.cid)))
+        self.assertIn("segreta123", json.dumps(chat.history(self.cid, private=True)))
+        self.assertEqual(tools.decision("private_append", "full"), "ask")
+        self.assertEqual(tools.decision("private_read", "ask"), "allow")
+        with self.assertRaises(PermissionError):
+            await tools.private_read(tools.Ctx(self.cid, None))
+        cloud = memory.prompt("Moodle", None, private=False).text
+        self.assertNotIn("File privato (solo", cloud)
+
+    async def test_memory_sources_follow_current_file_content(self):
+        self.memory_file("preferences.md", "Come rispondere", "- Usa sempre il modulo R-182.")
 
         async def local_stream(payload, run):
             yield {"choices": [{"delta": {"content": "OK"}}]}
@@ -2550,7 +2926,7 @@ for line in sys.stdin:
             await self.turn("E adesso?", "local", tools=["memory"], use_memory=False)
         first, second = [m for m in chat.history(self.cid) if m["role"] == "assistant"]
         refs = first["meta"]["sources"]
-        self.assertEqual([s["memory_id"] for s in refs], [item["id"]])
+        self.assertEqual([s["path"] for s in refs], ["preferences.md"])
         self.assertNotIn("R-182", json.dumps(refs))
         self.assertNotIn("sources", second["meta"])
         ref = refs[0]["ref"]
@@ -2558,14 +2934,14 @@ for line in sys.stdin:
         url = f"/api/chats/{self.cid}/memory-sources"
         async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
             response = (await api.get(url)).json()
-            self.assertEqual((response[ref]["status"], response[ref]["snippet"]), ("available", item["content"]))
+            self.assertEqual((response[ref]["status"], response[ref]["snippet"]), ("available", "- Usa sempre il modulo R-182."))
             self.assertEqual((await api.get(f"/api/chats/{another_chat}/memory-sources")).json(), {})
-            await main.edit_memory(item["id"], {"content": "La nuova procedura usa R-333."})
+            memory_files.apply({"op": "replace", "path": "preferences.md", "old": "R-182", "new": "R-333"})
             changed = (await api.get(url)).json()[ref]
             self.assertEqual(changed["status"], "updated")
             self.assertNotIn("snippet", changed)
-            await main.edit_memory(item["id"], {"project_id": other["id"]})
-            self.assertEqual((await api.get(url)).json()[ref], {"status": "unavailable"})
+            memory_files.apply({"op": "delete", "path": "preferences.md"})
+            self.assertEqual((await api.get(url)).json()[ref]["status"], "unavailable")
             db.execute("UPDATE messages SET active=0 WHERE id=?", (first["id"],))
             self.assertEqual((await api.get(url)).json(), {})
 
@@ -2857,6 +3233,7 @@ for line in sys.stdin:
         self.assertEqual(result.sources, [
             {"url": "https://example.com/doc", "title": "Doc", "snippet": "Due & tre", "kind": "search"},
         ])
+        self.assertEqual(result.source_context, {"provider": "brave", "region": "fr-fr", "period": "w"})
         self.assertIn("https://example.com/doc", result.text)
 
     async def test_ddgs_timeout_is_reported_as_tool_error(self):
@@ -2864,7 +3241,7 @@ for line in sys.stdin:
         with patch.object(web_tools.subprocess, "run", side_effect=error) as worker:
             with self.assertRaisesRegex(RuntimeError, "limite di attesa"):
                 await web_tools.search("ricerca di prova")
-        self.assertEqual(worker.call_args.kwargs["timeout"], 24)
+        self.assertEqual(worker.call_args.kwargs["timeout"], 40)
 
     async def test_web_reader_pins_public_destination_and_records_effective_url(self):
         requested = []
@@ -2888,6 +3265,7 @@ for line in sys.stdin:
         self.assertEqual(requested, ["/inizio", "/effettiva"])
         self.assertEqual(result.sources[0]["url"], "https://public.example/effettiva")
         self.assertEqual(result.sources[0]["kind"], "read")
+        self.assertEqual(result.source_context, {"requested_url": "https://public.example/inizio"})
         self.assertIn("Pagina di riferimento", result.text)
 
     async def test_web_reader_does_not_follow_redirect_to_local_service(self):
@@ -2903,6 +3281,7 @@ for line in sys.stdin:
     async def test_local_web_read_asks_and_stores_source_after_approval(self):
         url = "http://127.0.0.1:1234/appunti"
         item = {"url": url, "title": "Appunti", "snippet": "Testo", "kind": "read"}
+        evidence = web_tools.Evidence("Testo", [item], source_context={"requested_url": url})
 
         async def local_stream(payload, run):
             if payload["messages"][-1]["role"] == "user":
@@ -2914,7 +3293,7 @@ for line in sys.stdin:
 
         with (patch.object(chat, "stream_local", local_stream),
               patch.object(chat.manager, "state", {"status": "ready"}),
-              patch.object(web_tools, "fetch", AsyncMock(return_value=web_tools.Evidence("Testo", [item]))) as read):
+              patch.object(web_tools, "fetch", AsyncMock(return_value=evidence)) as read):
             opts = {"model": "local", "tools": ["web"], "permission_mode": "ask"}
             async for event in chat.run_turn(self.cid, "Leggi gli appunti.", [], opts):
                 if event["type"] == "approval":
@@ -2923,6 +3302,7 @@ for line in sys.stdin:
         read.assert_awaited_once_with(url, allow_private=True)
         stored = [m for m in chat.history(self.cid) if m["role"] == "tool"]
         self.assertEqual(stored[0]["meta"]["sources"], [item])
+        self.assertEqual(stored[0]["meta"]["source_context"], {"requested_url": url})
 
     @staticmethod
     def sse(*events):
@@ -3047,6 +3427,115 @@ for line in sys.stdin:
         state = await main.get_chat(self.cid)
         self.assertNotIn("firma-api-test", json.dumps(state))
         self.assertNotIn("firma-api-test", json.dumps(events))
+
+    async def test_ollama_catalog_chat_and_tool_round_trip(self):
+        requests = []
+        seen_tools = []
+        image = "data:image/png;base64,AAAA"
+
+        def lines(*events):
+            return Response(200, headers={"content-type": "application/x-ndjson; charset=utf-8"},
+                            text="\n".join(map(json.dumps, events)) + "\n")
+
+        def server(request):
+            path = request.url.path
+            if path == "/api/tags":
+                return Response(200, json={"models": [
+                    {"model": "prova:latest"}, {"name": "vettori:latest"}, {"name": "legacy:latest"},
+                ]})
+            body = json.loads(request.content)
+            if path == "/api/show":
+                if body["model"] == "legacy:latest":
+                    return Response(404)
+                if body["model"] == "vettori:latest":
+                    return Response(200, json={"capabilities": ["embedding"]})
+                return Response(200, json={
+                    "capabilities": ["completion", "vision", "tools", "thinking"],
+                    "parameters": "temperature 0.6\n num_ctx 8192\nnum_predict\t512",
+                    "model_info": {"prova.context_length": 131072},
+                    "thinking": {"values": [False, True, "high", "high", "low latency", 1, None, ""]},
+                })
+            self.assertEqual(path, "/api/chat")
+            self.assertEqual(body["model"], "prova:latest")
+            self.assertEqual(body["options"]["num_ctx"], 8192)
+            if not body["stream"]:
+                self.assertEqual(body["options"]["num_predict"], 42)
+                self.assertNotIn("think", body)
+                return Response(200, json={"done": True, "message": {"content": "Riassunto locale."}})
+            self.assertEqual(body["options"]["num_predict"], 512)
+            self.assertEqual(body["think"], "high")
+            self.assertEqual(next(m for m in body["messages"] if m["role"] == "user")["images"], ["AAAA"])
+            self.assertIn("write_file", [tool["function"]["name"] for tool in body["tools"]])
+            requests.append(body)
+            end = {"done": True, "done_reason": "stop", "eval_count": 24, "eval_duration": 2_000_000_000,
+                   "prompt_eval_count": 70, "prompt_eval_duration": 1_000_000_000}
+            if len(requests) == 1:
+                return lines({"message": {"thinking": "Preparo la prova."}, "done": False},
+                             {"message": {"tool_calls": [{"id": "ollama-tool-1", "function": {
+                                 "name": "write_file", "arguments": {"path": "prova.txt", "content": "Nota"},
+                             }}]}, "done": False},
+                             {"message": {"tool_calls": [{"function": {
+                                 "name": "read_file", "arguments": {"path": "prova.txt"},
+                             }}]}, "done": False}, end)
+            assistant, write_result, read_result = body["messages"][-3:]
+            self.assertEqual(assistant["thinking"], "Preparo la prova.")
+            self.assertEqual([call["function"]["name"] for call in assistant["tool_calls"]], ["write_file", "read_file"])
+            self.assertEqual(assistant["tool_calls"][0]["id"], "ollama-tool-1")
+            self.assertEqual((write_result["role"], write_result["tool_name"], write_result["tool_call_id"]),
+                             ("tool", "write_file", "ollama-tool-1"))
+            self.assertEqual(read_result["tool_name"], "read_file")
+            self.assertNotIn("tool_call_id", read_result)
+            self.assertIn("Nota", read_result["content"])
+            return lines({"message": {"content": "File verificato."}, "done": False}, end)
+
+        transport = MockTransport(server)
+        config = {"protocol": "ollama", "base_url": "http://127.0.0.1:11434", "name": "Ollama"}
+        file = tools.Ctx(self.cid, None).root / "prova.txt"
+        with patch.object(api_endpoints, "client", side_effect=lambda *args: AsyncClient(transport=transport)):
+            async with AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test") as api:
+                found = (await api.post("/api/endpoints/discover?details=true", json=config)).json()
+                self.assertEqual(found["models"], ["legacy:latest", "prova:latest"])
+                self.assertEqual(found["catalog"][0]["profile"], {})
+                profile = found["catalog"][1]["profile"]
+                self.assertEqual(profile, {"tools": True, "vision": True, "thinking_values": [False, True, "high", "low latency"],
+                                           "context_tokens": 8192, "max_output_tokens": 512})
+                saved = (await api.post("/api/endpoints", json={**config, "models": ["prova:latest"],
+                                        "model_overrides": {"prova:latest": profile}})).json()
+            self.assertEqual(saved["base_url"], "http://127.0.0.1:11434/api")
+            opts = {"model": f"api:{saved['id']}:prova:latest", "tools": ["files"], "permission_mode": "ask",
+                    "effort": 'ollama:"high"'}
+            events = []
+            async with asyncio.timeout(15), aclosing(chat.run_turn(self.cid, "Leggi il grafico e salva una nota.", [image], opts)) as stream:
+                async for event in stream:
+                    events.append(event)
+                    if event["type"] == "approval":
+                        seen_tools.append(event)
+                        if len(seen_tools) == 1:
+                            self.assertFalse(file.exists())
+                        self.assertTrue(chat.resolve_approval(self.cid, event["id"], "allow"))
+            self.assertFalse(any(ev["type"] == "error" for ev in events), events)
+            self.assertTrue(seen_tools)
+            endpoint = api_endpoints.get(saved["id"])
+            self.assertEqual(await api_endpoints.summarize(endpoint, "prova:latest", "Riassumi", max_tokens=42),
+                             "Riassunto locale.")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(file.read_text("utf-8"), "Nota")
+        assistant = chat.history(self.cid)[-1]
+        self.assertEqual(assistant["content"], "File verificato.")
+        self.assertEqual(assistant["meta"]["stats"]["prompt_tokens"], 70)
+        self.assertEqual(assistant["meta"]["stats"]["tps"], 12)
+
+    async def test_ollama_does_not_yield_tools_from_an_interrupted_stream(self):
+        event = {"message": {"tool_calls": [{"function": {"name": "write_file", "arguments": {"path": "prova.txt"}}}]}}
+        transport = MockTransport(lambda _: Response(200, headers={"content-type": "application/x-ndjson"},
+                                                     text=json.dumps(event) + "\n"))
+        endpoint = api_endpoints.Endpoint(id="ollama", protocol="ollama", name="Ollama", base_url="http://localhost:11434")
+        out = []
+        with patch.object(api_endpoints, "client", side_effect=lambda *args: AsyncClient(transport=transport)):
+            with self.assertRaisesRegex(native_protocols.ProtocolError, "prima del completamento"):
+                async for chunk in api_endpoints.stream(endpoint, {"model": "test", "messages": [], "stream": True}):
+                    out.append(chunk)
+        self.assertEqual(out, [])
 
     async def test_gemini_catalog_parallel_tools_and_history_across_endpoints(self):
         calls = []

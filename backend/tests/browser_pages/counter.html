@@ -1,0 +1,38 @@
+<!doctype html><html lang="it"><meta charset="utf-8"><title>Bench fotogrammi</title>
+<!-- Striscia leggibile dallo schermo: marcatore magenta, 16 bit del numero di fotogramma (bianco=1),
+     marcatore ciano, poi il blocco di input che alterna rosso/blu a ogni input dell'utente. -->
+<style>
+  html,body{margin:0;background:#808080;font:14px system-ui}
+  #strip{position:fixed;top:8px;left:8px;display:flex;z-index:10}
+  #strip div{width:24px;height:24px}
+  .m{background:#ff00ff}.c{background:#00ffff}
+  #bar{position:fixed;top:44px;left:0;width:60px;height:16px;background:#000}
+  #info{position:fixed;top:68px;left:8px;color:#fff}
+  #log{position:fixed;top:92px;left:8px;width:420px;height:60px}
+  .pad{height:4000px;background:linear-gradient(#808080,#606060)}
+</style>
+<div id="strip"><div class="m"></div><span id="bits" style="display:flex"></span><div class="c"></div><div id="inp" style="background:#ff0000"></div></div>
+<div id="bar"></div>
+<div id="info">fps pagina: <span id="fps">-</span></div>
+<textarea id="log" placeholder="Scrivi qui per la prova di digitazione"></textarea>
+<div class="pad"></div>
+<script>
+  // ?b=16 rimpicciolisce i blocchi della striscia per pannelli stretti (stesso valore per tutti i browser confrontati)
+  const B = +new URLSearchParams(location.search).get('b') || 24
+  document.querySelectorAll('#strip div').forEach((d) => { d.style.width = d.style.height = B + 'px' })
+  const bits = [...Array(16)].map(() => { const d = document.createElement('div'); d.style.width = d.style.height = B + 'px'; document.getElementById('bits').appendChild(d); return d })
+  let n = 0, last = performance.now(), count = 0, inputs = 0
+  const bar = document.getElementById('bar'), fps = document.getElementById('fps'), inp = document.getElementById('inp')
+  function frame(t) {
+    n = (n + 1) & 0xffff
+    for (let i = 0; i < 16; i++) bits[i].style.background = (n >> (15 - i)) & 1 ? '#ffffff' : '#000000'
+    bar.style.transform = `translateX(${(t / 4) % (innerWidth - 60)}px)`
+    count++
+    if (t - last >= 1000) { fps.textContent = count; count = 0; last = t }
+    requestAnimationFrame(frame)
+  }
+  requestAnimationFrame(frame)
+  const flip = () => { inputs++; inp.style.background = inputs % 2 ? '#0000ff' : '#ff0000' }
+  addEventListener('pointerdown', flip, true); addEventListener('keydown', flip, true); addEventListener('wheel', flip, { capture: true, passive: true })
+</script>
+</html>

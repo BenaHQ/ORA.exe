@@ -1,43 +1,98 @@
 # Lumen Studio
 
-Un'app locale in stile Unsloth Studio (senza la parte di training) per usare modelli GGUF in locale con **llama.cpp** o **Strata**, più gli abbonamenti Claude / ChatGPT / Gemini (via Antigravity) tramite le loro CLI ufficiali.
+Un'app locale in stile Unsloth Studio (senza la parte di training) per usare modelli in locale con **llama.cpp**, **Strata** o **Extensa**, più gli abbonamenti Claude / ChatGPT / Gemini (via Antigravity) tramite le loro CLI ufficiali.
 
-## Avvio
+## L'app
+
+Lumen Studio è un'app desktop Tauri: una shell in Rust (`desktop/src-tauri`) con la finestra WebView2, l'icona nella tray e il browser integrato, più il backend Python (`backend/`) che serve l'interfaccia React (`frontend/`) su 127.0.0.1. Non serve Chrome né Edge: WebView2 è un componente di Windows.
+
+Chiudere la finestra non ferma l'app: il backend (e il modello caricato) restano attivi nella tray. Dall'icona: clic per riaprire la finestra, tasto destro per vedere il modello caricato, scaricarlo (libera la VRAM) o uscire.
+
+### Installazione
+
+Esegui `Lumen Studio_<versione>_x64-setup.exe`: installa l'app per l'utente corrente (senza permessi di amministratore) con il collegamento nel menu Start. Il setup contiene già tutto ciò che serve all'app (Python 3.12 con le sue librerie e l'interfaccia): niente da installare a parte, nessun servizio esterno. Al primo avvio, se sul PC non c'è llama.cpp, Lumen scarica da sé la build adatta all'hardware (CUDA con una GPU NVIDIA, Vulkan con AMD o Intel Arc, altrimenti CPU) e ne mostra l'avanzamento in Impostazioni → Engine; gli altri engine (Strata, Extensa, audio, immagini) si installano solo se li scegli tu. Il setup non è firmato: Windows SmartScreen può chiedere conferma ("Ulteriori informazioni" → "Esegui comunque").
+
+Dove stanno i file dell'app installata:
+
+| Cosa | Percorso |
+|---|---|
+| Programma | `%LOCALAPPDATA%\Lumen Studio` |
+| Dati (chat, impostazioni, memoria, modelli scaricati) | `%LOCALAPPDATA%\studio.lumen.desktop\data` |
+| llama.cpp scaricato da Lumen | `%LOCALAPPDATA%\studio.lumen.desktop\data\engines\llamacpp` |
+| Log | `%LOCALAPPDATA%\studio.lumen.desktop\logs` (`shell.log` con le fasi di avvio, `server.log`) |
+
+Il disinstallatore chiede se eliminare anche i dati. Per portare i dati di un'installazione dal repo, chiudi Lumen e copia il contenuto di `<repo>\data` in `%LOCALAPPDATA%\studio.lumen.desktop\data`.
+
+### Creare l'installer
+
+Servono Rust (`winget install Rustlang.Rustup`), i Visual Studio Build Tools con "Sviluppo desktop C++", Node.js e uv.
+
+```powershell
+npm --prefix desktop install
+npm --prefix desktop run build
+```
+
+Il comando (`desktop/scripts/prepare-bundle.ps1`) compila l'interfaccia, prepara in `desktop\build\runtime` un Python 3.12 autonomo con le librerie del backend alle versioni di `backend/uv.lock` (lo rifà solo se cambiano) e produce `desktop\src-tauri\target\release\bundle\nsis\Lumen Studio_<versione>_x64-setup.exe` (circa 80 MB).
+
+### Sviluppo dal repo
 
 ```powershell
 .\start.ps1
 ```
 
-La prima volta prepara l'ambiente Python (con `uv`) e compila l'interfaccia, poi apre l'app in una finestra di Chrome senza barre. Opzioni:
+Allinea l'ambiente Python (`uv sync`), compila l'interfaccia e la shell se mancano e apre l'app. In questa modalità i dati stanno in `<repo>\data` e il venv in `%LOCALAPPDATA%\LumenStudio\venv`. Opzioni:
 
-- `-NoBrowser` avvia solo il server (http://127.0.0.1:8890)
-- `-Rebuild` ricompila l'interfaccia
+- `-Rebuild` ricompila interfaccia e shell
+- `-NoBrowser` avvia solo il server su http://127.0.0.1:8890, senza finestra (debug)
 
-Chiudere la finestra non ferma l'app: il server (e il modello caricato) restano attivi e Lumen compare nella tray di Windows. Dall'icona: clic per riaprire la finestra, tasto destro per vedere il modello caricato, scaricarlo (libera la VRAM) o uscire.
-
-Per fermare tutto (app ed engine) anche da terminale:
+Per fermare tutto (app ed engine) da terminale, sia dal repo sia installata:
 
 ```powershell
 .\stop.ps1
 ```
-
-Requisiti: `uv`, Node.js (solo per compilare l'interfaccia), Chrome o Edge (per il browser integrato).
 
 ## Cosa c'è
 
 | Sezione | Cosa fa |
 |---|---|
 | **Chat** | Streaming, ragionamento comprimibile con livello di effort (per i modelli locali i livelli sono letti dal chat template; per Claude, Codex e Antigravity si sceglie modello ed effort dal selettore), immagini (modelli con mmproj), statistiche tok/s, modifica/rigenera, compattazione del contesto automatica e manuale |
-| **Modelli** | I tuoi GGUF (cache Hugging Face, Unsloth Studio, `data/models`) con stima "sta in GPU / GPU+RAM"; ricerca e download dall'hub HF con proiettore visione |
+| **Modelli** | I tuoi GGUF (cache Hugging Face, `data/models` e le cartelle aggiunte in Impostazioni) con stima "sta in GPU / GPU+RAM"; ricerca e download dall'hub HF con proiettore visione |
 | **Engine e tuning** | Una pagina per modello: scegli l'engine (llama.cpp o Strata) e regoli i parametri raggruppati (contesto, KV cache, MoE/offload, batch, ragionamento, visione, speculative decoding, RoPE, avanzate). Comando generato visibile, log in tempo reale, benchmark con storico. Le impostazioni restano salvate per modello e per engine |
 | **Conoscenza** | Indice locale globale o per progetto. Ricerca per parole e significato su documenti, immagini, audio e video con EmbeddingGemma 2 |
 | **Memoria** | Fatti che il modello salva e ritrova tra le chat |
 | **Skill** | Formato SKILL.md (compatibile con Claude Code, importabili) |
-| **Fine-tuning** | Addestramento LoRA, QLoRA o completo con la CLI di Unsloth Studio già installata: dataset da Hugging Face o da file, editor degli esempi (chat, istruzione/risposta, testo) per creare e correggere dataset JSONL, generazione di nuovi esempi con il modello locale caricato a partire da una descrizione, verifica della configurazione e del PC, log in tempo reale, esportazione in GGUF dentro `data/models` per usarlo in chat |
 | **Anteprima** | Pagine HTML, SVG e Markdown create dal modello in un pannello accanto alla chat, in un iframe isolato, con vista codice e apertura in una finestra a parte |
 | **Plugin** | Pacchetti di skill, comandi / e server MCP nel formato di Claude Code e Cowork: da ZIP, da cartella o dai plugin di Claude già presenti sul PC. I server MCP arrivano spenti |
 | **Tool e MCP** | Ricerca web, lettura pagine, file e Python in una cartella di lavoro, browser integrato, server MCP (stesso JSON di Claude Desktop) |
 | **Progetti** | Istruzioni, documenti e cartella di lavoro condivisi dalle chat del progetto |
+| **Connettori** | Posta, calendario e archivi pronti da collegare: Microsoft 365 (Outlook, calendario, OneDrive, con accesso tramite codice Microsoft), Google Workspace (Gmail, Calendar, Drive, Documenti, Fogli), Notion, GitHub e cartelle del PC. Lumen scrive la configurazione MCP, mostra lo stato e permette di attivare, modificare o rimuovere ogni connettore; la modalità solo lettura è attiva per impostazione predefinita |
+| **Documenti creati** | Libreria di tutti i file prodotti nelle chat (Word, Excel, PowerPoint, PDF, email, pagine, immagini) con filtro per tipo, ricerca, anteprima e collegamento alla chat d'origine |
+
+### Documenti Office
+
+Con lo strumento **File** attivo il modello consegna file veri invece di incollare il testo in chat:
+
+- `create_document` crea un documento Word da Markdown, con titoli, elenchi, tabelle, citazioni, immagini e interruzioni di pagina (`<!-- pagebreak -->`).
+- `create_spreadsheet` crea un foglio Excel con più fogli, intestazioni, filtri, riga dei totali, formati numerici, larghezze delle colonne e grafici (colonne, barre, linee, torta). Numeri, percentuali, importi in euro e date all'italiana diventano valori veri.
+- `create_presentation` crea una presentazione PowerPoint 16:9 con diapositive di titolo, sezione, contenuto, due colonne, tabella, immagine, grafico, citazione, numeri chiave e chiusura, con note del relatore e cinque temi. Il layout `chart` inserisce un grafico vero di PowerPoint (colonne, barre, linee, aree, torta, anello, colonne impilate), modificabile e con i dati incorporati, nei colori del tema; si può aggiungere anche a una presentazione esistente con `edit_presentation`. Anche nei documenti Word un blocco ```chart inserisce un grafico vero di Word, sia in `create_document` sia in `edit_document`. L'anteprima disegna i grafici di Word, PowerPoint ed Excel invece di rimandare all'app di Office.
+- `export_pdf` converte Word, Excel o PowerPoint in PDF con Microsoft Office, se installato.
+- `edit_spreadsheet` modifica un Excel esistente senza ricrearlo: celle, nuove righe (inserite sopra la riga Totale, con totali, filtro e grafici che si allargano), aggiornamento o eliminazione delle righe che corrispondono a un valore, nuovi fogli, formati e larghezze. Le formule si spostano come in Excel. Con `destination` salva una copia. L'operazione `pivot` crea un foglio di riepilogo (tabella pivot) raggruppato per una colonna — totale, conteggio, media, massimo o minimo, % sul totale, primi N, grafico — con formule SOMMA.PIÙ.SE/CONTA.PIÙ.SE collegate ai dati, che restano giuste quando i dati cambiano. L'operazione `highlight` aggiunge formattazione condizionale (scadenze passate o vicine, soglie, testo, duplicati, primi N, scale di colori, barre, anche sulla riga intera e con condizioni su altre colonne) e il risultato elenca le righe evidenziate oggi; `dropdown` aggiunge elenchi a discesa o limiti a numeri e date. Regole e elenchi seguono le righe aggiunte o eliminate, e l'anteprima mostra i colori delle celle e delle regole.
+- `edit_document` modifica un Word esistente conservando stili e impaginazione: sostituisce testo (anche spezzato tra stili diversi, in tabelle e intestazioni), aggiunge contenuti dopo un paragrafo o in fondo a una sezione, riscrive una sezione intera, aggiunge in fondo ed elimina paragrafi. `document_outline` mostra i titoli delle sezioni.
+- `edit_presentation` modifica un PowerPoint esistente: sostituisce testo, riscrive titolo e punti di una diapositiva, aggiorna le note, aggiunge (nello stesso tema o layout del file), sposta ed elimina diapositive, rinumerando i contatori «n / totale».
+- `create_calendar_event` prepara inviti di calendario `.ics` (orari in ora italiana, partecipanti, link della videochiamata, promemoria, ricorrenze, eventi di più giorni) da aprire in Outlook o nel calendario, con anteprima nell'app; come per le email, Lumen non invia nulla.
+- `compare_spreadsheets` confronta due versioni di un Excel o CSV abbinando le righe per una colonna chiave (scelta da sola se non indicata): righe aggiunte, eliminate e celle cambiate con la differenza, in un Excel con riepilogo e la nuova versione evidenziata (il commento mostra il valore precedente).
+- `edit_pdf`, `combine_pdfs`, `split_pdf` e `pdf_form_fields` lavorano sui PDF senza programmi esterni: compilano moduli (anche resi non modificabili), uniscono, dividono, estraggono, ruotano e riordinano pagine, aggiungono numeri di pagina, filigrane e timbri, e proteggono con password AES-256.
+- Con `track_changes` `edit_document` registra le modifiche come revisioni vere di Word (barrato e sottolineato con autore, da accettare o rifiutare in Word) e lascia attive le Revisioni; l'operazione ``comment`` aggiunge commenti a margine. Anteprima e lettura dei documenti mostrano il testo revisionato e i commenti esistenti.
+- `compare_documents` confronta due versioni (Word, PDF o testo) e crea un Word con le revisioni evidenziate: aggiunte sottolineate in blu, eliminazioni barrate in rosso, con l'elenco delle modifiche nella risposta.
+- `fill_template` compila un modello Word, PowerPoint o Excel con segnaposto `{{campo}}` (anche spezzati tra stili diversi, nelle tabelle e nelle intestazioni). Funziona anche in serie, come la stampa unione: un documento per ogni riga di un elenco o di un file `.xlsx`/`.csv`, con nomi come `Lettera {{Cliente}}.docx`. `template_fields` elenca i campi di un modello.
+- `create_email_draft` prepara una bozza `.eml` con destinatari, testo formattato e allegati della cartella di lavoro. Si apre in Outlook o nell'app di posta predefinita per essere rivista e inviata: Lumen non invia nulla.
+- `move_file` sposta o rinomina un file senza mai sovrascrivere, utile per riordinare cartelle.
+
+`read_file` legge anche Excel e PowerPoint, con i valori calcolati delle formule. I file Office si vedono in anteprima nei pannelli **Anteprima** e **Attività → File**, con i pulsanti per aprirli nell'app di Office, esportarli in PDF o mostrarli nella cartella.
+
+In **Impostazioni → Documenti Office** scegli lo stile dell'ufficio: nome dell'azienda, colore principale, carattere, tema delle presentazioni, piè di pagina e logo. Lumen li applica a tutti i documenti creati.
+
+Nella schermata iniziale della chat, le **attività di esempio** (Documenti, Excel e dati, Presentazioni, Ricerca, Organizza, Codice) preparano il messaggio e attivano gli strumenti giusti; il primo segnaposto tra parentesi quadre resta selezionato per essere sostituito subito.
 
 In **Modelli → Confronta** puoi inviare lo stesso prompt a due, tre o quattro modelli locali o API. Scegli una prova per un controllo rapido o tre per confrontare le mediane. Lumen conserva risposte, tempi, conteggi disponibili ed errori nella cronologia del confronto.
 
@@ -59,7 +114,18 @@ Con **Qwen Image 2.1**, encoder di testo e VAE già nel catalogo, **Modelli → 
 
 Le modalità **Chiedi**, **Intelligente**, **Automatico** e **Accesso completo** determinano le richieste di conferma. Puoi scegliere eccezioni per i singoli tool. Durante la chat la richiesta appare nella conversazione.
 
-Il browser integrato usa un profilo separato dal tuo Chrome e non scrive mai nei campi password.
+Il browser integrato funziona come «Browser use» di Unsloth Studio. Si attiva dal menu **Strumenti** del compositore, dove compare il chip **Browser**, e richiede un modello che usi gli strumenti.
+
+- **Browser vero**: come il WebView2 di Unsloth è un Chrome/Edge reale, non headless, con la finestra fuori schermo, e si usa dal pannello. Dalla barra si può scrivere un indirizzo o una ricerca (DuckDuckGo). Se un sito chiede una verifica anti-bot, il pannello lo segnala: la completi tu e il modello prosegue.
+- **Ricerca dell'agente**: `web_search` interroga motori espliciti a due livelli (Wikipedia, Brave, DuckDuckGo, Mojeek, Startpage, poi Grokipedia e Yahoo) e in ultima istanza l'API di Wikipedia. Non serve una chiave; la chiave Brave resta facoltativa.
+- **Vista dal vivo**: il pannello accanto alla chat mostra in diretta cosa fa il modello. Puoi cliccare, scorrere e scrivere direttamente nella pagina.
+- **Stop**: con **Stop** fermi il modello, completi tu un passaggio (per esempio un accesso o un pagamento) e poi gli chiedi di continuare.
+- **Approvazioni**: accessi, invii di moduli, acquisti ed eliminazioni chiedono conferma nel pannello con Consenti / Nega. Una richiesta senza risposta scade dopo 2 minuti.
+- **Screenshot**: con `browser_screenshot` i modelli con visione vedono la pagina. Gli altri lavorano su testo ed elementi numerati.
+- **Richiedi modifiche**: trascini un riquadro sulla pagina e la parte selezionata arriva nel compositore come citazione con immagine. Funziona anche sui file allegati aperti nel pannello (PDF, Word, Excel, PowerPoint, testi, immagini).
+- **Permessi** (Estensioni → Tool e MCP → Browser): navigazione con eccezioni per sito, azioni, download, clic senza etichetta, cronologia e script.
+- **Limiti**: il browser apre solo siti pubblici http/https, mai localhost, rete privata o `file://`. Usa un profilo separato dal tuo Chrome e una sola scheda. Password, dati di pagamento e caricamenti di file li inserisci tu.
+- **Accesso completo** salta le conferme. Siti e download bloccati restano bloccati e gli script chiedono sempre.
 
 In **Modifica progetto → Applica permessi cartella** puoi scegliere l’accesso predefinito dell’assistente e aggiungere eccezioni per le sottocartelle. Vince la regola del percorso più specifico. Le regole valgono anche per le citazioni `@file` e la copia delle risorse delle skill. Per allegare file, consenti la lettura di `allegati`.
 
@@ -201,7 +267,7 @@ Con **Ollama**, Lumen propone `http://127.0.0.1:11434` e cerca i modelli già pr
 
 ## Engine
 
-**llama.cpp**: viene usato il `llama-server` installato da Unsloth Studio (rilevato da solo, con le librerie CUDA). Puoi indicarne un altro in Impostazioni.
+**llama.cpp**: lo gestisce Lumen. Se manca lo scarica dalle release ufficiali di ggml-org (checksum verificato) in `data/engines/llamacpp/<build>` e propone gli aggiornamenti in Impostazioni → Engine. Puoi indicare un altro `llama-server` in Impostazioni; non vengono usate installazioni di altre app.
 
 Default scelti in base ai benchmark su RTX 5060 Laptop 8 GB:
 
@@ -214,6 +280,10 @@ Default scelti in base ai benchmark su RTX 5060 Laptop 8 GB:
 | Gemma 4 26B-A4B Q4_K_XL | + MTP | **48 tok/s** | 380 tok/s |
 
 Per questo il draft MTP si attiva da solo quando è presente accanto al modello, DSpark no.
+
+**Extensa**: engine C++/CUDA per Qwen4-35B-A3B NVFP4 (pesi safetensors) con il drafter DFlash2. Lumen trova `extensa.exe` e i modelli nella cartella `extensa-local` accanto all'app (eseguibile in `extensa-*/build`, pesi in `models`); percorsi diversi si indicano in Impostazioni → Engine. Il drafter viene abbinato da solo al modello della stessa famiglia. Avvia `extensa serve` sulla porta 8093 con il runtime CUDA e MSVC portabile di `extensa-local`; contesto, VRAM lasciata libera, finestra speculativa, thread CPU e rilascio della GPU dopo inattività si regolano in **Engine e tuning**. Su RTX 5060 Laptop il modello è pronto in circa 30 s e genera intorno ai 50-60 tok/s.
+
+Nel selettore dei modelli, scegliendo un modello locale parte un conto alla rovescia di 15 secondi: se non invii nulla e non cambi scelta, il modello si carica da solo. **Ora** lo carica subito, la × annulla (si caricherà al primo messaggio).
 
 **Strata** ([Niko1221/Strata](https://github.com/Niko1221/Strata), MIT): supportato ma non ancora installato. Nella pagina Engine, scegliendo Strata compare il pulsante di installazione, che esegue l'installer ufficiale dopo una conferma. In alternativa:
 
@@ -251,5 +321,5 @@ Tutto resta in `data/`: database SQLite (chat, progetti, memoria, indice documen
 
 ## Struttura
 
-- `backend/lumen/`: FastAPI. `engines.py` (schemi parametri e processi), `chat.py` (loop agente, compattazione, CLI), `tools.py` (strumenti e permessi), `rag.py`, `models_hub.py`, `mcp_client.py`, `browser.py`, `skills.py`
+- `backend/lumen/`: FastAPI. `engines.py` (schemi parametri e processi), `chat.py` (loop agente, compattazione, CLI), `tools.py` (strumenti e permessi), `rag.py`, `models_hub.py`, `mcp_client.py`, `browser.py` e `browser_policy.py` (browser integrato e permessi), `skills.py`
 - `frontend/src/`: React + Vite. Stile e token di colore ripresi da Unsloth Studio (verde `#17b88b`, Inter / Space Grotesk / JetBrains Mono, tema scuro e chiaro)

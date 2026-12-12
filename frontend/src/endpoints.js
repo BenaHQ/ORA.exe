@@ -12,6 +12,7 @@ export function apiCapabilities(endpoint, modelId) {
     context_tokens: override?.context_tokens ?? endpoint.context_tokens,
     max_output_tokens: override?.max_output_tokens ?? endpoint.max_output_tokens,
     include_usage: override?.include_usage ?? endpoint.include_usage,
+    thinking_values: override?.thinking_values ?? endpoint.thinking_values,
   }
 }
 

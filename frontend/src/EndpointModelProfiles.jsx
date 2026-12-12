@@ -1,4 +1,5 @@
 import { modelOverrides } from './endpoints'
+import { ollamaThinkingLabel } from './effort'
 
 const yesNo = (value) => value ? 'Sì' : 'No'
 const tokens = (value) => value ? value.toLocaleString('it-IT') : 'predefinito'
@@ -20,6 +21,7 @@ export function catalogDescription(profile) {
   if (profile?.max_output_tokens) parts.push(`${tokens(profile.max_output_tokens)} token in uscita`)
   if (typeof profile?.vision === 'boolean') parts.push(profile.vision ? 'immagini' : 'senza immagini')
   if (typeof profile?.tools === 'boolean') parts.push(profile.tools ? 'strumenti' : 'senza strumenti')
+  if (profile?.thinking_values?.length) parts.push(`ragionamento · ${profile.thinking_values.map(ollamaThinkingLabel).join(', ')}`)
   return parts.join(' · ')
 }
 
@@ -29,7 +31,8 @@ export default function EndpointModelProfiles({ models, selected, onSelect, endp
   const hasProfile = Object.values(overrides).some((value) => value != null)
   const source = catalogModel?.profile
   const catalogAvailable = source && Object.values(source).some((value) => value != null)
-  const catalogChanged = catalogAvailable && Object.entries(source).some(([key, value]) => value != null && overrides[key] !== value)
+  const catalogChanged = catalogAvailable && Object.entries(source).some(([key, value]) => value != null
+    && (Array.isArray(value) ? JSON.stringify(overrides[key]) !== JSON.stringify(value) : overrides[key] !== value))
   return <fieldset className="card pad col api-model-profiles">
     <legend>Impostazioni per modello</legend>
     <label className="col">Modello da configurare
@@ -60,6 +63,9 @@ export default function EndpointModelProfiles({ models, selected, onSelect, endp
       {endpoint.protocol === 'openai' && <BooleanOverride label="Statistiche token del modello" value={overrides.include_usage}
         inherited={endpoint.include_usage} onChange={(include_usage) => onChange({ include_usage })} />}
     </div>
+    {endpoint.protocol === 'ollama' && overrides.thinking_values?.length > 0 && <span className="tiny muted">
+      Livelli di ragionamento in chat · {overrides.thinking_values.map(ollamaThinkingLabel).join(', ')}
+    </span>}
     <span className="tiny muted">Un campo numerico vuoto eredita la connessione. Zero usa il comportamento predefinito.</span>
     {hasProfile && <div><button type="button" className="btn sm ghost" onClick={() => onChange(null)}>Usa predefiniti</button></div>}
   </fieldset>

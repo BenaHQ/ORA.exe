@@ -112,12 +112,15 @@ def _search_ddgs(query: str, config: SearchSettings, count: int, period: str) ->
     try:
         result = subprocess.run(
             [sys.executable, "-B", worker], input=json.dumps(params).encode("utf-8"),
-            capture_output=True, timeout=24, creationflags=CREATE_NO_WINDOW,
+            capture_output=True, timeout=40, creationflags=CREATE_NO_WINDOW,
         )
     except subprocess.TimeoutExpired as e:
-        raise RuntimeError("La ricerca DDGS ha superato il limite di attesa.") from e
+        raise RuntimeError("La ricerca ha superato il limite di attesa. Riprova, oppure apri direttamente un indirizzo noto.") from e
+    if result.returncode == 3:
+        raise RuntimeError("I motori di ricerca hanno limitato le richieste: aspetta un minuto, "
+                           "oppure leggi direttamente un indirizzo noto con fetch_url.")
     if result.returncode:
-        raise RuntimeError("La ricerca DDGS è temporaneamente indisponibile.")
+        raise RuntimeError("La ricerca è temporaneamente indisponibile. Riprova tra poco.")
     return json.loads(result.stdout)
 
 
@@ -131,6 +134,7 @@ async def search(query: str, max_results: int | None = None, period: str = "") -
     count = min(max(int(max_results if max_results is not None else config.max_results), 1), MAX_RESULTS)
     rows = (await _search_brave(query, config, count, period) if config.provider == "brave"
             else await asyncio.to_thread(_search_ddgs, query, config, count, period))
+    context = {"provider": config.provider, "region": config.region, "period": period}
     sources = {}
     for row in rows:
         try:
@@ -143,9 +147,9 @@ async def search(query: str, max_results: int | None = None, period: str = "") -
         if len(sources) >= count:
             break
     if not sources:
-        return Evidence("Nessun risultato per questa ricerca.", [])
+        return Evidence("Nessun risultato per questa ricerca.", [], source_context=context)
     output = "\n\n".join(f"[{i}] {s['title']}\n{s['url']}\n{s['snippet']}" for i, s in enumerate(sources.values(), 1))
-    return Evidence(output, list(sources.values()))
+    return Evidence(output, list(sources.values()), source_context=context)
 
 
 async def _resolve(url: httpx.URL, allow_private: bool) -> list[str]:
@@ -219,6 +223,23 @@ def _curl_download(curl: str, url: httpx.URL, address: str) -> Download:
     return Download(info["response_code"], info.get("content_type") or "", body, info.get("redirect_url") or "")
 
 
+BOT_MARKERS = (b"cf-chl", b"cf_chl", b"challenge-form", b"challenge-platform", b"just a moment...", b"attention required! | cloudflare",
+               b"captcha-delivery.com", b"datadome", b"g-recaptcha", b"h-captcha", b"hcaptcha.com",
+               b"/sorry/index", b"unusual traffic", b"are you a robot", b"verify you are human", b"anomaly-modal")
+
+
+def bot_check(doc: Download) -> bool:
+    """Pagina di verifica anti-bot (Cloudflare, DataDome, reCAPTCHA, hCaptcha, Google, DuckDuckGo)."""
+    if doc.status not in (200, 202, 403, 429, 503) or len(doc.body) > 400_000:
+        return False
+    head = doc.body[:200_000].lower()
+    if doc.status != 200:
+        return any(marker in head for marker in BOT_MARKERS)
+    # Con HTTP 200 solo le pagine-sfida vere e brevi: un modulo di contatto con reCAPTCHA non conta.
+    return len(head) < 60_000 and any(m in head for m in (b"cf-chl", b"cf_chl", b"challenge-form", b"challenge-platform", b"just a moment...",
+                                                          b"captcha-delivery.com", b"/sorry/index", b"anomaly-modal"))
+
+
 def _extract(doc: Download, url: httpx.URL) -> tuple[str, str]:
     ctype = doc.content_type.lower()
     if "application/pdf" in ctype or doc.body.startswith(b"%PDF-"):
@@ -269,7 +290,11 @@ async def fetch(value: str, *, allow_private: bool = False) -> Evidence:
         if doc.status in REDIRECT_CODES and doc.location:
             url = http_url(str(url.join(doc.location)))
             continue
-        if not 200 <= doc.status < 300:
+        if not 200 <= doc.status < 300 or bot_check(doc):
+            if bot_check(doc):
+                # Come Unsloth: non si riprova e non si aggira, si cambia fonte o si passa all'utente.
+                raise RuntimeError("Il sito mostra una verifica anti-bot: riprovare non serve. Usa un'altra fonte, "
+                                   "oppure apri la pagina con browser_open e chiedi all'utente di completare la verifica nel pannello.")
             raise RuntimeError(f"Il sito ha restituito HTTP {doc.status}.")
         title, text = await asyncio.to_thread(_extract, doc, url)
         if not text.strip():
@@ -278,5 +303,6 @@ async def fetch(value: str, *, allow_private: bool = False) -> Evidence:
         excerpt = text[:12000]
         if len(text) > len(excerpt):
             excerpt += "\n…[contenuto troncato]"
-        return Evidence(f"{head['title']}\nFonte: {head['url']}\n\n{excerpt}", [head])
+        return Evidence(f"{head['title']}\nFonte: {head['url']}\n\n{excerpt}", [head],
+                        source_context={"requested_url": str(start)})
     raise ValueError("Il collegamento ha troppi reindirizzamenti.")

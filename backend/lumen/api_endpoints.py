@@ -1,6 +1,7 @@
-"""Connessioni chat verso endpoint compatibili con OpenAI, Anthropic e Gemini."""
+"""Connessioni chat verso endpoint compatibili con OpenAI, Anthropic, Gemini e Ollama."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import json
@@ -11,7 +12,7 @@ from contextlib import aclosing
 from typing import Annotated, Literal
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StringConstraints, ValidationInfo, field_validator, model_validator
 
 from . import db, native_protocols
 
@@ -20,6 +21,8 @@ ModelId = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, 
 ContextTokens = Annotated[int, Field(ge=0, le=10_000_000)]
 OutputTokens = Annotated[int, Field(ge=0, le=1_000_000)]
 OutputParameter = Literal["max_tokens", "max_completion_tokens"]
+ThinkingValue = StrictBool | Annotated[str, StringConstraints(min_length=1, max_length=80)]
+ThinkingOptions = Annotated[list[ThinkingValue], Field(max_length=16)]
 
 
 def is_loopback(url: httpx.URL) -> bool:
@@ -39,6 +42,7 @@ class ModelOverrides(BaseModel):
     tools: bool | None = None
     vision: bool | None = None
     include_usage: bool | None = None
+    thinking_values: ThinkingOptions | None = None
 
 
 class ModelCapabilities(BaseModel):
@@ -47,13 +51,14 @@ class ModelCapabilities(BaseModel):
     vision: bool = False
     include_usage: bool = False
     max_output_tokens: OutputTokens = 0
+    thinking_values: ThinkingOptions | None = None
 
 
 class EndpointConfig(ModelCapabilities):
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
     name: str = Field(min_length=1, max_length=80)
-    protocol: Literal["openai", "anthropic", "gemini"] = "openai"
+    protocol: Literal["openai", "anthropic", "gemini", "ollama"] = "openai"
     base_url: str = Field(min_length=1, max_length=1000)
     key_env: str = Field(default="", pattern=r"^(?:[a-zA-Z_][a-zA-Z_0-9]*)?$", max_length=120)
     models: list[ModelId] = Field(default_factory=list, max_length=1000)
@@ -70,7 +75,7 @@ class EndpointConfig(ModelCapabilities):
         if (url.scheme not in {"https", "http"} or not url.host or url.userinfo
                 or url.query or url.fragment):
             raise ValueError("Inserisci un URL HTTP(S) senza credenziali, query o frammenti.")
-        version = "/v1beta" if info.data.get("protocol") == "gemini" else "/v1"
+        version = {"gemini": "/v1beta", "ollama": "/api"}.get(info.data.get("protocol"), "/v1")
         return str(url).rstrip("/") if url.path.strip("/") else str(url.copy_with(path=version))
 
     @field_validator("models")
@@ -213,7 +218,7 @@ def _catalog_model(item: dict, protocol: str, openrouter: bool) -> CatalogModel 
         caps.context_tokens = _token_limit(item.get("inputTokenLimit"), 10_000_000)
         caps.max_output_tokens = _token_limit(item.get("outputTokenLimit"), 1_000_000)
     else:
-        mid = item.get("id")
+        mid = (item.get("model") or item.get("name")) if protocol == "ollama" else item.get("id")
         if protocol == "anthropic":
             label = item.get("display_name")
             caps.context_tokens = _token_limit(item.get("max_input_tokens"), 10_000_000)
@@ -240,11 +245,68 @@ def _catalog_model(item: dict, protocol: str, openrouter: bool) -> CatalogModel 
     return CatalogModel(id=mid.strip(), label=label or None, profile=caps)
 
 
+async def _ollama_catalog(http: httpx.AsyncClient, base_url: str) -> list[CatalogModel]:
+    response = await http.get(f"{base_url}/tags")
+    _check(response)
+    items = response.json()["models"]
+    if not isinstance(items, list):
+        raise TypeError
+    found = {}
+    for item in items:
+        if isinstance(item, dict) and (model := _catalog_model(item, "ollama", False)):
+            found.setdefault(model.id, model)
+        if len(found) == 1000:
+            break
+    capacity = asyncio.Semaphore(6)
+
+    async def describe(model: CatalogModel) -> None:
+        try:
+            async with capacity:
+                reply = await http.post(f"{base_url}/show", json={"model": model.id}, timeout=3)
+                _check(reply)
+                details = reply.json()
+        except (EndpointError, httpx.RequestError, ValueError):
+            return
+        if not isinstance(details, dict):
+            return
+        capabilities = details.get("capabilities")
+        if isinstance(capabilities, list) and capabilities:
+            if "completion" not in capabilities and "embedding" in capabilities:
+                del found[model.id]
+                return
+            model.profile.tools = "tools" in capabilities
+            model.profile.vision = "vision" in capabilities
+        parameters = details.get("parameters")
+        if isinstance(parameters, str):
+            for name, _, value in (line.strip().partition(" ") for line in parameters.replace("\t", " ").splitlines()):
+                value = value.strip()
+                if name in {"num_ctx", "num_predict"} and re.fullmatch(r"[0-9]{1,8}", value):
+                    if name == "num_ctx":
+                        model.profile.context_tokens = _token_limit(int(value), 10_000_000)
+                    else:
+                        model.profile.max_output_tokens = _token_limit(int(value), 1_000_000)
+        thinking = details.get("thinking")
+        values = thinking.get("values") if isinstance(thinking, dict) else None
+        if isinstance(values, list):
+            accepted = [value for value in values[:16] if isinstance(value, bool) or
+                        (isinstance(value, str) and value.strip() and len(value) <= 80)]
+            model.profile.thinking_values = list(dict.fromkeys(accepted)) or None
+
+    try:
+        async with asyncio.timeout(10):
+            await asyncio.gather(*(describe(model) for model in tuple(found.values())))
+    except TimeoutError:
+        pass
+    return [found[key] for key in sorted(found)]
+
+
 async def discover_catalog(endpoint: EndpointConfig) -> list[CatalogModel]:
     url = httpx.URL(endpoint.base_url)
     openrouter = url.host == "openrouter.ai" and url.path.rstrip("/") == "/api/v1"
     try:
         async with client(endpoint, 15) as http:
+            if endpoint.protocol == "ollama":
+                return await _ollama_catalog(http, endpoint.base_url)
             found: dict[str, CatalogModel] = {}
             params: dict[str, str] = {}
             for _ in range(20):
@@ -286,6 +348,13 @@ def _generation_request(endpoint: Endpoint, payload: dict, output: int) -> tuple
     if endpoint.protocol == "openai" and output:
         payload = {key: value for key, value in payload.items() if key not in ("max_tokens", "max_completion_tokens")}
         payload[endpoint.output_token_parameter] = output
+    if endpoint.protocol == "ollama":
+        caps = endpoint.capabilities(payload["model"])
+        payload = {**payload, "ollama_context": caps.context_tokens}
+        if "think" in payload:
+            think = payload["think"]
+            if not isinstance(think, (bool, str)) or think not in (caps.thinking_values or []):
+                del payload["think"]
     return native_protocols.request(endpoint.protocol, endpoint.base_url, payload, output)
 
 
@@ -317,6 +386,19 @@ async def _native_events(endpoint: Endpoint, response: httpx.Response) -> AsyncI
             yield chunk
 
 
+async def _ollama_objects(response: httpx.Response) -> AsyncIterator[dict]:
+    async for line in response.aiter_lines():
+        if not line.strip():
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError as e:
+            raise EndpointError("Evento di streaming non valido da Ollama.") from e
+        if not isinstance(obj, dict) or obj.get("error"):
+            raise EndpointError("Errore di streaming da Ollama.")
+        yield obj
+
+
 async def stream(endpoint: Endpoint, payload: dict, *, max_output_tokens: int | None = None) -> AsyncIterator[dict]:
     try:
         caps = endpoint.capabilities(payload["model"])
@@ -327,6 +409,15 @@ async def stream(endpoint: Endpoint, payload: dict, *, max_output_tokens: int | 
         async with client(endpoint, httpx.Timeout(30, read=900)) as http:
             async with http.stream("POST", url, json=body) as r:
                 _check(r)
+                if endpoint.protocol == "ollama":
+                    if r.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in {
+                        "application/x-ndjson", "application/ndjson",
+                    }:
+                        raise EndpointError("Ollama non restituisce uno stream NDJSON.")
+                    async with aclosing(native_protocols.ollama_events(_ollama_objects(r))) as events:
+                        async for chunk in events:
+                            yield chunk
+                    return
                 if "text/event-stream" not in r.headers.get("content-type", "").lower():
                     raise EndpointError("Il server API non restituisce uno stream SSE.")
                 if endpoint.protocol != "openai":

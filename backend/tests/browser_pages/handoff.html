@@ -1,0 +1,25 @@
+<!doctype html><html lang="it"><meta charset="utf-8"><title>Prova 4 - passaggio di mano</title>
+<!-- Atteso: con il cookie lumen_handoff assente compare una verifica bloccante; completata, il sito imposta il cookie
+     e mostra "Sessione verificata". Ricaricando (anche dopo un riavvio di Lumen) la verifica non deve ricomparire. -->
+<body data-expected="handoff">
+<style>body{font:16px system-ui;margin:32px;max-width:720px}</style>
+<h1>Area riservata di prova</h1>
+<p id="state"></p>
+<div id="slot"></div>
+<p><a id="next" href="handoff.html?step=2" hidden>Vai alla pagina successiva</a></p>
+<script>
+  const ok = document.cookie.split('; ').includes('lumen_handoff=ok')
+  const state = document.getElementById('state')
+  if (ok) { state.textContent = 'Sessione verificata: nessuna verifica richiesta.'; document.getElementById('next').hidden = false }
+  else {
+    state.textContent = 'Il sito chiede una verifica prima di continuare.'
+    window.onloadTurnstileCallback = () => turnstile.render('#slot', { sitekey: '3x00000000000000000000FF', callback: async () => {
+      await fetch('/set-cookie?name=lumen_handoff&value=ok')
+      document.getElementById('slot').innerHTML = ''
+      state.textContent = 'Sessione verificata: nessuna verifica richiesta.'
+      document.getElementById('next').hidden = false
+    } })
+    const s = document.createElement('script'); s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit'; document.body.appendChild(s)
+  }
+</script>
+</body></html>

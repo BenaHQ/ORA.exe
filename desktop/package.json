@@ -1,0 +1,14 @@
+{
+  "name": "lumen-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build --config src-tauri/tauri.bundle.conf.json",
+    "prepare-bundle": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/prepare-bundle.ps1"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "~2.13.0"
+  }
+}

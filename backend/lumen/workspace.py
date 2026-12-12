@@ -27,11 +27,13 @@ TEXT_EXT = {".txt", ".md", ".py", ".js", ".jsx", ".ts", ".tsx", ".json", ".csv",
             ".xml", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".sh", ".ps1", ".bat", ".sql", ".r", ".java", ".c",
             ".h", ".cpp", ".hpp", ".cs", ".go", ".rs", ".rb", ".php", ".swift", ".kt", ".lua", ".tex", ".svg", ".log",
             ".env.example", ".gitignore", ".m", ".jl", ".vue", ".svelte"}
-DOC_EXT = {".pdf", ".docx"}
+DOC_EXT = {".pdf", ".docx", ".xlsx", ".xlsm", ".pptx"}
 MAX_FILES = 3000
 MAX_TEXT = 256 * 1024          # file più grandi non entrano nel confronto testuale
 MAX_SNAPSHOT = 24 * 1024 * 1024
 MAX_BINARY_SNAPSHOT = 8 * 1024 * 1024
+MAX_RESULT_FILE = 16 * 1024 * 1024
+MAX_RESULT_SNAPSHOT = 32 * 1024 * 1024
 ATTACH_DIR = "allegati"
 log = logging.getLogger(__name__)
 
@@ -41,6 +43,10 @@ CREATE TABLE IF NOT EXISTS file_changes (
   before TEXT, after TEXT, binary INTEGER DEFAULT 0, created REAL
 );
 CREATE INDEX IF NOT EXISTS idx_changes_chat ON file_changes(chat_id, created);
+CREATE TABLE IF NOT EXISTS remote_artifacts (
+  change_id TEXT PRIMARY KEY REFERENCES file_changes(id) ON DELETE CASCADE,
+  data BLOB NOT NULL
+);
 """
 
 
@@ -217,8 +223,32 @@ def snapshot(root: Path, *, accept: Callable[[str], bool] | None = None) -> Snap
     return Snapshot(files, not errors and len(paths) <= MAX_FILES)
 
 
-def record_changes(chat_id: str, root: Path, before: Snapshot, after: Snapshot, *, isolated: bool) -> int:
+def _result_bytes(root: Path, path: str, state: FileState, available: int) -> bytes | None:
+    limit = min(MAX_RESULT_FILE, available)
+    if state.size > limit:
+        return None
+    if state.data is not None:
+        return state.data
+    try:
+        target = folder_access.direct_target(root, folder_access.relative_path(path))
+        with target.open("rb") as file:
+            first = os.fstat(file.fileno())
+            if not stat.S_ISREG(first.st_mode) or (first.st_size, first.st_mtime_ns) != (state.size, state.mtime_ns):
+                return None
+            data = file.read(state.size + 1)
+            last = os.fstat(file.fileno())
+        if len(data) == state.size and (last.st_size, last.st_mtime_ns) == (state.size, state.mtime_ns):
+            return data
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def record_changes(chat_id: str, root: Path, before: Snapshot, after: Snapshot, *, isolated: bool,
+                   capture_results: bool = False) -> int:
     rows = []
+    results = []
+    remaining = MAX_RESULT_SNAPSHOT
     for path in sorted(set(before.files) | set(after.files)):
         if path.startswith(ATTACH_DIR + "/"):
             continue  # gli allegati li carica l'utente, non il modello
@@ -234,14 +264,24 @@ def record_changes(chat_id: str, root: Path, before: Snapshot, after: Snapshot, 
         kind = "added" if not b else "deleted" if not a else "modified"
         binary = int((b is not None and b.text is None) or (a is not None and a.text is None))
         reversible = isolated and (b is None or b.data is not None) and (a is None or a.digest is not None)
-        rows.append((db.new_id(), chat_id, path, kind, b.text if b else None, a.text if a else None, binary, db.now(),
+        change_id = db.new_id()
+        digest = a.digest if a else None
+        if a and capture_results:
+            data = _result_bytes(root, path, a, remaining)
+            if data is not None:
+                results.append((change_id, data))
+                remaining -= len(data)
+                digest = digest or _digest(data)
+        rows.append((change_id, chat_id, path, kind, b.text if b else None, a.text if a else None, binary, db.now(),
                      str(root), b.data if b and reversible else None, b.mode if b else None,
-                     a.digest if a else None, a.mode if a else None, int(reversible)))
+                     digest, a.mode if a else None, int(reversible)))
     if rows:
         with closing(db.connect()) as c, c:
             c.executemany("INSERT INTO file_changes(id, chat_id, path, kind, before, after, binary, created, "
                           "workspace_root, before_bytes, before_mode, after_digest, after_mode, reversible) "
                           "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            if results:
+                c.executemany("INSERT INTO remote_artifacts(change_id, data) VALUES (?,?)", results)
     return len(rows)
 
 

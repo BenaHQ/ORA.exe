@@ -1,9 +1,10 @@
-import { useState } from 'react'
-import { LoaderCircle, Minimize2, RotateCcw } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { LoaderCircle, Minimize2, RotateCcw, X } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
 import { api } from './api'
 import { useApp } from './store'
-import { Meter, Modal } from './ui'
+import { Meter, Modal, uiZoom } from './ui'
 import { engineLabel, isChatModel, localSelection, localValue } from './localModels'
 import { apiSelection } from './endpoints'
 import { contextInput, formatContextNumber } from './contextUsage'
@@ -28,6 +29,11 @@ function ContextUsage({ context, selectedModel }) {
       {context?.round > 1 && <span className="tiny muted">Passaggio {context.round}</span>}
     </div>
     {context?.model && <div className="small muted">{context.model}</div>}
+    {context?.previous_model && <div className="small">Contesto ripreso da <strong>{context.previous_model}</strong></div>}
+    {context?.history_tool_references > 0 && <div className="tiny muted">
+      {context.history_tool_references === 1 ? '1 risultato precedente incluso come riferimento'
+        : `${formatContextNumber(context.history_tool_references)} risultati precedenti inclusi come riferimenti`}
+    </div>}
     {context?.cli ? <>
       {context.handoff_chars != null && <div className="small">{formatContextNumber(context.handoff_chars)} caratteri preparati da Lumen
         {' · '}{context.session_reused ? 'Sessione ripresa' : 'Nuova sessione'}</div>}
@@ -56,8 +62,38 @@ function ContextUsage({ context, selectedModel }) {
   </section>
 }
 
-export default function ChatContextDialog({ chat, messages, context, running, onClose, onChanged }) {
-  const { engine, endpoints, models, strataModels, options, toast } = useApp()
+/** Scheda ancorata sopra il pulsante del contesto: si chiude con Esc o cliccando fuori. */
+function AnchoredSheet({ anchor, title, footer, onClose, children }) {
+  const ref = useRef(null)
+  useEffect(() => {
+    const k = (e) => { if (e.key === 'Escape') onClose() }
+    const h = (e) => {
+      if (ref.current?.contains(e.target) || e.target.closest?.('.ctx-mini')) return
+      onClose()
+    }
+    window.addEventListener('keydown', k)
+    document.addEventListener('mousedown', h)
+    return () => { window.removeEventListener('keydown', k); document.removeEventListener('mousedown', h) }
+  }, [onClose])
+  const z = uiZoom()
+  const vw = window.innerWidth / z, vh = window.innerHeight / z, top = anchor.top / z
+  const width = Math.min(460, vw - 24)
+  const left = Math.max(12, Math.min(anchor.right / z - width, vw - width - 12))
+  const bottom = vh - top + 8
+  return createPortal(
+    <div ref={ref} className="ctx-sheet" role="dialog" aria-label={title}
+      style={{ left, bottom, width, maxHeight: Math.max(240, top - 24) }}>
+      <div className="ctx-sheet-head">
+        <strong className="grow">{title}</strong>
+        <button className="icon-btn" aria-label="Chiudi" onClick={onClose}><X size={15} /></button>
+      </div>
+      <div className="ctx-sheet-body">{children}</div>
+      {footer && <div className="ctx-sheet-foot">{footer}</div>}
+    </div>, document.body)
+}
+
+export default function ChatContextDialog({ chat, messages, context, running, anchor, onClose, onChanged }) {
+  const { engine, endpoints, models, strataModels, extensaModels, options, toast } = useApp()
   const current = options.model || 'local'
   const active = ['ready', 'starting'].includes(engine.status)
     ? localValue(engine.engine, engine.model_id) : ''
@@ -70,6 +106,7 @@ export default function ChatContextDialog({ chat, messages, context, running, on
     if (isChatModel(model)) local.set(localValue('llamacpp', model.id), `${model.name} · llama.cpp`)
   }
   for (const model of strataModels) local.set(localValue('strata', model.id), `${model.name} · Strata`)
+  for (const model of extensaModels) local.set(localValue('extensa', model.id), `${model.name} · Extensa`)
   const pinned = localSelection(current)
   if (pinned && !local.has(current)) {
     const model = models.find((item) => item.id === pinned.modelId)
@@ -107,8 +144,9 @@ export default function ChatContextDialog({ chat, messages, context, running, on
     finally { setWorking('') }
   }
   const close = () => { if (!working) onClose() }
+  const Shell = anchor ? AnchoredSheet : Modal
   return (
-    <Modal title="Gestisci contesto" width={640} className="modal-fixed-actions" onClose={close}
+    <Shell title="Gestisci contesto" width={640} className="modal-fixed-actions" anchor={anchor} onClose={close}
       footer={<><button className="btn" disabled={Boolean(working)} onClick={close}>Chiudi</button>
         <button className="btn primary" disabled={disabled || !(local.has(selected) || destination)}
           onClick={() => change('compact')}>
@@ -146,6 +184,6 @@ export default function ChatContextDialog({ chat, messages, context, running, on
         <span className="tiny muted">La soglia in Impostazioni continua a valere per la compattazione automatica.</span>
       </div>}
       {error && <div role="alert" className="small">{error}</div>}
-    </Modal>
+    </Shell>
   )
 }

@@ -110,6 +110,11 @@ CREATE TABLE IF NOT EXISTS profiles (
   model_id TEXT NOT NULL, engine TEXT NOT NULL, params TEXT NOT NULL, updated REAL,
   PRIMARY KEY (model_id, engine)
 );
+CREATE TABLE IF NOT EXISTS engine_presets (
+  id TEXT PRIMARY KEY, model_id TEXT NOT NULL, engine TEXT NOT NULL, name TEXT NOT NULL,
+  params TEXT NOT NULL, created REAL, used REAL
+);
+CREATE INDEX IF NOT EXISTS engine_presets_model ON engine_presets(model_id, engine);
 CREATE TABLE IF NOT EXISTS api_endpoints (
   id TEXT PRIMARY KEY, config TEXT NOT NULL, created REAL NOT NULL
 );
@@ -119,6 +124,22 @@ CREATE TABLE IF NOT EXISTS model_comparisons (
 CREATE TABLE IF NOT EXISTS model_downloads (
   id TEXT PRIMARY KEY, item TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS remote_identity (
+  slot INTEGER PRIMARY KEY CHECK(slot=1), instance_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS remote_worker_jobs (
+  id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+  request TEXT NOT NULL, started INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS remote_chat_jobs (
+  id TEXT PRIMARY KEY, chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  target TEXT NOT NULL, request TEXT NOT NULL, created REAL NOT NULL, snapshot TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_remote_chat_jobs ON remote_chat_jobs(chat_id, created);
+CREATE TABLE IF NOT EXISTS browser_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL, title TEXT DEFAULT '', ts REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_browser_history_ts ON browser_history(ts);
 """
 
 
@@ -164,9 +185,11 @@ def init() -> None:
             "WHERE rowid NOT IN (SELECT rowid FROM memory_fts)"
         )
     chat_search.init(c)
-    from . import attachment_context, schedules
+    from . import attachment_context, memory_files, memory_jobs, schedules
     attachment_context.init(c)
     schedules.init(c)
+    memory_files.init(c)
+    memory_jobs.init(c)
 
 
 def new_id() -> str:

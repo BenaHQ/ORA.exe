@@ -9,9 +9,9 @@ from dataclasses import dataclass
 from time import perf_counter
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
-from . import api_endpoints, chat, db, engines
+from . import api_endpoints, chat, db, engines, tool_benchmark
 
 
 MAX_OUTPUT = 256
@@ -19,18 +19,27 @@ MAX_RESPONSE_CHARS = 16_000
 SAMPLE_TIMEOUT = 180
 log = logging.getLogger(__name__)
 
+LAUNCH_FIELDS = {
+    "strata": {"context", "kv", "parallel", "mtp", "drafting", "vision", "tune", "expert_cache", "reserve_vram_mib", "vram_elastic"},
+    "extensa": {"ctx", "vram_headroom", "dflash", "spec_window", "tree_spec", "cpu_threads"},
+    "llamacpp": {"ctx_size", "cache_type_k", "cache_type_v", "kv_offload", "n_gpu_layers", "parallel", "load_mode", "flash_attn",
+                 "cpu_moe", "n_cpu_moe", "moe_cache_mib", "batch_size", "ubatch_size", "threads", "threads_batch", "spec_type", "spec_draft_n_max"},
+}
+
 
 class ComparisonRequest(BaseModel):
-    prompt: str = Field(max_length=8_000)
+    prompt: str = Field(default="", max_length=8_000)
     models: list[str] = Field(min_length=2, max_length=4)
     repetitions: Literal[1, 3] = 1
+    mode: Literal["text", "tools"] = "text"
+    seed: str | None = Field(default=None, pattern=r"^[a-f0-9]{12}$")
 
-    @field_validator("prompt")
-    @classmethod
-    def clean_prompt(cls, value: str) -> str:
-        if not (text := value.strip()):
+    @model_validator(mode="after")
+    def clean_prompt(self):
+        self.prompt = self.prompt.strip()
+        if self.mode == "text" and not self.prompt:
             raise ValueError("Scrivi il prompt da provare.")
-        return text
+        return self
 
     @field_validator("models")
     @classmethod
@@ -67,7 +76,8 @@ def target_for(selection: str) -> Target:
 
 
 def list_recent() -> list[dict]:
-    return db.rows("""SELECT id, created, status, substr(json_extract(report, '$.prompt'), 1, 96) AS prompt
+    return db.rows("""SELECT id, created, status, substr(json_extract(report, '$.prompt'), 1, 96) AS prompt,
+                             coalesce(json_extract(report, '$.mode'), 'text') AS mode
                       FROM model_comparisons ORDER BY created DESC LIMIT 20""")
 
 
@@ -84,6 +94,37 @@ def _milliseconds(seconds: float) -> float:
 
 def _count(value: object) -> int | None:
     return value if type(value) is int and value >= 0 else None
+
+
+def _recorded_parameter(field: dict, value: object) -> bool:
+    if value is None:
+        return True
+    kind = field["type"]
+    if kind == "select":
+        return value in field["options"]
+    if kind == "int":
+        return type(value) is int
+    if kind == "bool":
+        return type(value) is bool
+    return type(value) is int or (isinstance(value, str) and len(value) <= 8 and
+                                  (value in ("", "auto", "all") or value.isdecimal()))
+
+
+def _local_configuration(state: dict, output: int = MAX_OUTPUT) -> dict:
+    engine = state.get("engine")
+    config = {"context_tokens": _count(state.get("n_ctx")), "output_limit": output,
+              "reasoning": "off", "prompt_cache": False}
+    raw = state.get("params")
+    if engine not in LAUNCH_FIELDS or not isinstance(raw, dict):
+        return config
+    params = engines.launch_parameters(engine, raw)
+    config["engine"] = engine
+    for field in engines.ENGINES[engine]["fields"]:
+        key = field["key"]
+        if key in LAUNCH_FIELDS[engine] and _recorded_parameter(field, params[key]):
+            config[key] = params[key]
+    config["custom_flags"] = any(params.get(key) for key in ("extra_args", "override_tensor", "chat_template_kwargs", "chat_template_file", "preset"))
+    return config
 
 
 async def _measure(events, run: chat.Run) -> dict:
@@ -124,6 +165,10 @@ class Comparison:
         self.interrupting = False
         self.report = {"prompt": request.prompt, "repetitions": request.repetitions,
                        "models": [target.describe() for target in targets], "results": [], "current": None}
+        if request.mode == "tools":
+            self.report.update(mode="tools", prompt="Prove di utilizzo degli strumenti",
+                               suite=tool_benchmark.VERSION, seed=request.seed or db.new_id()[:12],
+                               cases=[{"id": case, "label": label} for case, label in tool_benchmark.CASES])
         db.execute("INSERT INTO model_comparisons VALUES (?, ?, 'running', ?)", (self.id, self.created, self._json()))
 
     def _json(self) -> str:
@@ -132,30 +177,55 @@ class Comparison:
     def save(self, status: str = "running") -> None:
         db.execute("UPDATE model_comparisons SET status=?, report=? WHERE id=?", (status, self._json(), self.id))
 
-    async def sample(self, target: Target, current: dict) -> dict:
+    async def sample(self, target: Target, current: dict, case: tool_benchmark.Case | None) -> dict:
+        output = tool_benchmark.MAX_OUTPUT if case else MAX_OUTPUT
         messages = [{"role": "user", "content": self.report["prompt"]}]
-        payload = {"messages": messages, "stream": True, "max_tokens": MAX_OUTPUT}
+        payload = {"messages": messages, "stream": True, "max_tokens": output}
         if target.endpoint:
             endpoint, model = target.endpoint
             caps = endpoint.capabilities(model)
-            current.update(phase="generating", output_limit=min(MAX_OUTPUT, caps.max_output_tokens or MAX_OUTPUT))
+            if case and not caps.tools:
+                return {"status": "unsupported", "error": "Gli strumenti sono disattivati nel profilo di questo modello API."}
+            limit = min(output, caps.max_output_tokens or output)
+            current.update(phase="generating", output_limit=limit, configuration={
+                "protocol": endpoint.protocol, "api_context_tokens": caps.context_tokens or None,
+                "output_limit": limit, "reasoning": "provider",
+            })
             self.save()
             payload["model"] = model
             if caps.include_usage and endpoint.protocol == "openai":
                 payload["stream_options"] = {"include_usage": True}
-            return await _measure(api_endpoints.stream(endpoint, payload, max_output_tokens=MAX_OUTPUT), self.run)
+            if case:
+                def generate(history, tools):
+                    return api_endpoints.stream(endpoint, {**payload, "messages": history, "tools": tools},
+                                                max_output_tokens=output)
+                return await tool_benchmark.run_case(case, generate, self.run, native=endpoint.protocol != "openai")
+            return await _measure(api_endpoints.stream(endpoint, payload, max_output_tokens=output), self.run)
 
         prepare = perf_counter()
         async with engines.manager.lease(target.local) as state:
             if target.local is None and state.get("model_id"):
                 raise ValueError("Il modello attivo è cambiato.")
             current.update(phase="generating", name=state.get("model_name") or target.name,
-                           engine=state.get("engine"), context=state.get("n_ctx"), output_limit=MAX_OUTPUT,
+                           engine=state.get("engine"), context=state.get("n_ctx"), output_limit=output,
+                           configuration=_local_configuration(state, output),
                            preparation_ms=_milliseconds(perf_counter() - prepare))
             self.save()
             payload.update(model=state.get("served_id") or "local", cache_prompt=False,
                            stream_options={"include_usage": True}, **chat.reasoning_payload({"effort": "off"}, state))
+            if case:
+                def generate(history, tools):
+                    return chat.stream_local({**payload, "messages": history, "tools": tools}, self.run)
+                return await tool_benchmark.run_case(case, generate, self.run, native=False)
             return await _measure(chat.stream_local(payload, self.run), self.run)
+
+    def trials(self):
+        for trial in range(1, self.report["repetitions"] + 1):
+            if "cases" in self.report:
+                for case in self.report["cases"]:
+                    yield trial, tool_benchmark.case_for(case["id"], self.report["seed"], trial)
+            else:
+                yield trial, None
 
     async def work(self) -> None:
         global active
@@ -163,15 +233,17 @@ class Comparison:
         status = "done"
         try:
             for target in self.targets:
-                for trial in range(1, self.report["repetitions"] + 1):
+                for trial, case in self.trials():
                     if self.run.cancel.is_set():
                         return
                     current = {**target.describe(), "trial": trial, "phase": "preparing"}
+                    if case:
+                        current["case"] = case.id
                     self.report["current"] = current
                     self.save()
                     try:
                         async with asyncio.timeout(SAMPLE_TIMEOUT):
-                            result = {**await self.sample(target, current), "status": "done"}
+                            result = {"status": "done", **await self.sample(target, current, case)}
                     except TimeoutError:
                         result = {"status": "error", "error": f"Tempo massimo di {SAMPLE_TIMEOUT} secondi superato."}
                     except (LookupError, RuntimeError, ValueError) as e:

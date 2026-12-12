@@ -1,6 +1,6 @@
 # Lumen Studio e le app di riferimento
 
-Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 2026). ✅ presente, 🟡 parziale, ❌ assente.
+Confronto con Claude Cowork (e ChatGPT Work per il lavoro d'ufficio), Codex app e Unsloth Studio (stato all'8 dicembre 2026). ✅ presente, 🟡 parziale, ❌ assente.
 
 ## Cowork (lavoro su file e attività)
 
@@ -15,10 +15,31 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Turni in background, coda, notifiche desktop | ✅ | Attività delle chat, Impostazioni → Chat |
 | Piano con avanzamento e approvazione | ✅ | Modalità Piano, Attività → Avanzamento |
 | Permessi (chiedi, intelligente, automatico, completo) | ✅ | Composer |
-| Browser integrato | ✅ | Pannello Browser |
+| Browser integrato | ✅ | Pannello Browser dal vivo (come «Browser use» di Unsloth): controllo manuale, Stop, approvazioni nel pannello, permessi per sito, screenshot, Richiedi modifiche, file allegati accanto alla chat |
 | Domande di chiarimento | ✅ | Schede di domanda in chat |
 | Plugin (pacchetti di skill, MCP e comandi installabili insieme) | ✅ | Plugin |
 | Anteprima di artifact HTML interattivi | ✅ | Pannello Anteprima (si apre da solo quando il modello crea HTML, SVG o Markdown) |
+| Creazione di documenti Word, fogli Excel e presentazioni PowerPoint | ✅ | Strumento File: `create_document`, `create_spreadsheet` (formule, totali, grafici), `create_presentation` (9 layout, 5 temi, note) |
+| Grafici in presentazioni e relazioni, visibili in anteprima | ✅ | Layout `chart` di `create_presentation`/`edit_presentation` e blocco ```chart di `create_document`/`edit_document` (grafici nativi modificabili); l'anteprima disegna i grafici di Word, Excel e PowerPoint |
+| Lettura di Excel e PowerPoint con valori calcolati | ✅ | `read_file`, allegati, Conoscenza |
+| Anteprima dei file Office nell'app | ✅ | Pannello Anteprima, Attività → File |
+| Esportazione in PDF e apertura nell'app di Office | ✅ | Pulsanti dell'anteprima, strumento `export_pdf` (richiede Microsoft Office) |
+| Stile dell'ufficio (logo, colore, carattere, piè di pagina) | ✅ | Impostazioni → Documenti Office |
+| Libreria dei file creati | ✅ | Documenti creati |
+| Attività di esempio per iniziare | ✅ | Schermata iniziale della chat |
+| Riordino di cartelle (sposta e rinomina senza sovrascrivere) | ✅ | Strumento `move_file` |
+| Modifica di fogli Excel esistenti (righe, stati, totali, grafici) | ✅ | Strumento `edit_spreadsheet` |
+| Evidenziazioni automatiche ed elenchi a discesa in Excel | ✅ | `edit_spreadsheet` con op `highlight` (formattazione condizionale: scadenze, soglie, duplicati, scale di colori, barre, riga intera, condizioni su altre colonne), `clear_highlights` e `dropdown`; l'anteprima mostra colori e regole come Excel |
+| Riepiloghi e tabelle pivot con formule vive | ✅ | `edit_spreadsheet` con op `pivot`: foglio raggruppato per colonna con SOMMA.PIÙ.SE/CONTA.PIÙ.SE/MEDIA.PIÙ.SE, % sul totale e grafico; l'anteprima calcola anche queste formule |
+| Modifica di documenti Word esistenti (sezioni, sostituzioni, aggiunte) | ✅ | Strumenti `edit_document` e `document_outline` |
+| Modifiche come revisioni di Word (accetta/rifiuta) e commenti a margine | ✅ | `edit_document` con `track_changes` e l'operazione `comment`; i commenti esistenti si leggono e si vedono in anteprima |
+| Confronto tra versioni con revisioni evidenziate | ✅ | Strumenti `compare_documents` (Word, PDF, testo) e `compare_spreadsheets` (Excel e CSV, celle cambiate evidenziate) |
+| Modifica di presentazioni esistenti (testo, note, diapositive nuove nel tema del file) | ✅ | Strumento `edit_presentation` |
+| Lavoro sui PDF (moduli, unione, divisione, pagine, numeri, filigrane, password) | ✅ | Strumenti `edit_pdf`, `combine_pdfs`, `split_pdf`, `pdf_form_fields`; attività di esempio PDF |
+| Documenti da modello e stampa unione | ✅ | Strumenti `fill_template` e `template_fields` |
+| Bozze email con allegati da rivedere e inviare | ✅ | Strumento `create_email_draft`, anteprima e Apri in Posta |
+| Inviti di calendario per riunioni e scadenze | ✅ | Strumento `create_calendar_event` (.ics con partecipanti, link, promemoria e ricorrenze), anteprima e Apri in Calendario |
+| Connettori a posta, calendario e archivi come in ChatGPT Work | ✅ | Connettori: Microsoft 365, Google Workspace, Notion, GitHub, cartelle del PC (server MCP configurati da un modulo, con accesso e stato) |
 
 ## Codex app (lavoro sul codice)
 
@@ -52,10 +73,8 @@ Confronto con Claude Cowork, Codex app e Unsloth Studio (stato al 7 dicembre 202
 | Uso di modelli già serviti da altre applicazioni | ✅ | Connessioni API compatibili con OpenAI, Ollama nativo, Anthropic Messages e Gemini GenerateContent |
 | Tuning dell'engine per modello e benchmark | ✅ | Engine e tuning |
 | Confronto tra modelli | ✅ | Modelli → Confronta |
-| Fine-tuning (LoRA/QLoRA) | ✅ | Fine-tuning (tramite la CLI di Unsloth Studio) |
-| Preparazione dataset | ✅ | Fine-tuning → File sul PC → Nuovo o Modifica (editor degli esempi JSONL/JSON) |
-| Generazione di esempi con un modello (Data Recipes) | ✅ | Editor del dataset → Genera (usa il modello locale caricato) |
-| Esportazione in GGUF dopo l'addestramento | ✅ | Fine-tuning → Esporta |
+
+Fine-tuning, dataset e addestramento sono esclusi di proposito: Lumen è pensata per chi usa i modelli, non per chi li addestra.
 
 ## Lacune rimaste
 

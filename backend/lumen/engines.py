@@ -1,6 +1,6 @@
 """Engine di inferenza: schemi dei parametri (per la UI) e gestione dei processi.
 
-Due engine supportati: llama.cpp (llama-server) e Strata (`strata launch`).
+Tre engine supportati: llama.cpp (llama-server), Strata (`strata launch`) ed Extensa (`extensa serve`).
 Gira un modello alla volta: caricarne uno nuovo scarica il precedente.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ import psutil
 
 from . import db, models_hub
 from .config import CREATE_NO_WINDOW, DATA_DIR, find_llama_server, find_strata, load_settings
-from . import strata
+from . import engine_info, extensa, moe_auto, strata
 
 KV_TYPES = ["f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4_nl"]
 
@@ -66,7 +66,7 @@ LLAMA_FIELDS = [
     F("n_cpu_moe", "Expert su CPU (primi N layer)", "int", 0, "-ncmoe",
       "Sposta in RAM gli expert dei primi N layer. 0 = disattivo.", "moe", min=0, max=128, step=1, slider=True, omit=0),
     F("moe_cache_mib", "Cache expert in VRAM", "text", "", "--moe-cache-mib",
-      "MiB di VRAM per gli expert più usati, oppure 'auto'.", "moe", choices=["", "auto", "1024", "2048"]),
+      "MiB di VRAM per gli expert più usati, oppure 'auto' (Lumen la misura prima dell'avvio).", "moe", choices=["", "auto", "1024", "2048"]),
     F("moe_cache_cpu_share", "Quota miss calcolata su CPU", "float", 0, "--moe-cache-cpu-share",
       "Quota degli expert non in cache calcolati dalla CPU invece di copiarli in VRAM. 0 = default.", "moe",
       min=0, max=1, step=0.05, slider=True, omit=0),
@@ -152,8 +152,23 @@ STRATA_FIELDS = [
       options=["quick", "thorough", "skip"]),
     F("expert_cache", "Cache expert", "text", "auto", None, "Numero di expert in VRAM o 'auto'.", "memory",
       set_key="expert-cache", choices=["auto", "64", "128", "256"], omit="auto"),
-    F("vram_reserve_mib", "VRAM riservata (MiB)", "int", 0, None, "VRAM lasciata libera per altre app.", "memory",
-      set_key="vram-reserve-mib", min=0, max=8192, step=256, omit=0),
+    F("reserve_vram_mib", "VRAM riservata (MiB)", "int", None, None,
+      "Vuoto usa il valore di Strata. Imposta 0 per chiedere esplicitamente zero MiB di riserva.", "memory",
+      set_key="vram-reserve-mib", min=0, max=8192, step=256),
+    F("ram_keep_gib", "RAM da lasciare libera (GiB)", "float", None, None,
+      "Vuoto usa il valore di Strata (6 GiB dalla 0.1.77). 0 = arena degli expert in RAM ogni volta che ci sta.", "memory",
+      set_key="ram-keep-gib", min=0, max=16, step=0.5),
+    F("ple_table", "Tabella n-gram", "select", "", None,
+      "Quale versione della lookup table usare: Q4 (quella fornita) o Q8_0 (più precisa, 20,3 GB su disco).", "memory",
+      options=["", "q4", "q8"], requires="ngram", launch=False,
+      labels={"": "Decide Strata", "q4": "Q4 (10,7 GB, originale)", "q8": "Q8_0 (20,3 GB, più precisa)"}),
+    F("ple_io", "Lookup table n-gram", "select", "", None,
+      "Dove legge la tabella n-gram (PLE): SSD, cache di Windows o tutta in RAM. Vuoto = decide Strata.", "memory",
+      set_key="ple-io", options=["", "direct", "mmap", "ram"], requires="ngram",
+      labels={"": "Decide Strata", "direct": "SSD (direct)", "mmap": "Cache di Windows (mmap)", "ram": "Tutta in RAM"}),
+    F("ple_row_cache_mib", "Cache righe della tabella (MiB)", "int", None, None,
+      "RAM per le righe della tabella già lette. Vuoto = default di Strata (~90 MiB).", "memory",
+      set_key="ple-row-cache", min=0, max=4096, step=64, requires="ngram", scale=1048576 / 90),
     F("idle_unload", "Scarica dopo inattività (s)", "int", 0, None, "0 = mai.", "memory", set_key="idle-unload",
       min=0, max=7200, step=60, omit=0),
     F("vram_elastic", "VRAM elastica", "bool", False, None, "Libera VRAM quando altre app la chiedono.", "memory",
@@ -162,11 +177,59 @@ STRATA_FIELDS = [
     F("extra_args", "Argomenti extra", "text", "", None, "Altri flag di `strata launch`.", "advanced", raw=True),
 ]
 
+# ---------------------------------------------------------------- Extensa
+EXTENSA_GROUPS = [
+    {"id": "context", "title": "Contesto e memoria", "icon": "memory"},
+    {"id": "accel", "title": "Decodifica speculativa", "icon": "zap"},
+    {"id": "perf", "title": "Prestazioni", "icon": "gauge"},
+    {"id": "advanced", "title": "Avanzate", "icon": "sliders", "advanced": True},
+]
+
+EXTENSA_FIELDS = [
+    F("ctx", "Lunghezza contesto", "select", "32768", "--ctx",
+      "Token di contesto. La KV cache cresce a pagine solo quando la conversazione si allunga, quindi un contesto "
+      "grande non occupa VRAM finché non serve.", "context",
+      options=["8192", "16384", "32768", "65536", "131072"],
+      labels={"8192": "8k", "16384": "16k", "32768": "32k", "65536": "64k", "131072": "128k"}),
+    F("vram_headroom", "VRAM lasciata libera (MiB)", "int", 512, "--vram-headroom",
+      "VRAM riservata al desktop e alle altre app prima di riempire la cache degli expert. Più bassa = più expert "
+      "in VRAM e generazione più veloce.", "context", min=16, max=2048, step=16, slider=True, unit="MiB"),
+    F("idle_sleep", "Libera la GPU dopo inattività (s)", "int", 0, "--idle-sleep",
+      "Dopo questi secondi senza richieste Extensa libera tutta la VRAM e la RAM degli expert, e ricarica da solo "
+      "alla richiesta successiva (circa 25 s). 0 = resta sempre pronto.", "context",
+      min=0, max=7200, step=60, omit=0, unit="s"),
+    F("dflash", "Drafter DFlash2", "bool", True, None,
+      "Usa il modello draft DFlash2 accanto ai pesi: circa 2× più veloce in generazione con 166 MiB di VRAM.", "accel"),
+    F("spec_window", "Finestra speculativa", "int", 8, "--spec-window",
+      "Token proposti dal drafter a ogni passo (fino a 16 sui testi ripetuti).", "accel",
+      min=1, max=16, step=1, slider=True, omit=8, when=["dflash", "==", True]),
+    F("tree_spec", "Speculazione a due rami", "bool", True, None,
+      "Verifica due proposte nello stesso passo: di solito più veloce.", "accel",
+      env="EXTENSA_TREE_SPEC", when=["dflash", "==", True]),
+    F("cpu_threads", "Thread CPU per gli expert", "int", 0, None,
+      "Thread che calcolano gli expert non in VRAM. 0 = automatico (core P ed E, esclusi quelli a basso consumo).",
+      "perf", min=0, max=32, step=1, omit=0, env="EXTENSA_CPU_THREADS"),
+    F("ple_cache_mb", "Cache tabella PLE in RAM (MiB)", "int", 8, "--ple-cache-mb",
+      "RAM per le righe già lette della tabella n-gram (PLE) che sta sull'SSD.", "perf",
+      min=1, max=256, step=1, omit=8, unit="MiB"),
+    F("buffered_ple", "Lettura PLE con cache di Windows", "bool", False, None,
+      "Legge la tabella PLE con la cache del sistema invece dell'accesso diretto all'SSD.", "perf",
+      flag_on="--buffered-ple"),
+    F("extra_args", "Argomenti extra", "text", "", None, "Altri flag di `extensa serve`, così come li scriveresti.",
+      "advanced", raw=True),
+]
+
+engine_info.apply(LLAMA_FIELDS, engine_info.LLAMA_INFO)
+engine_info.apply(STRATA_FIELDS, engine_info.STRATA_INFO)
+
 ENGINES = {
     "llamacpp": {"name": "llama.cpp", "groups": LLAMA_GROUPS, "fields": LLAMA_FIELDS,
                  "description": "Engine di riferimento per i GGUF. Massimo controllo su VRAM, MoE e speculative decoding."},
     "strata": {"name": "Strata", "groups": STRATA_GROUPS, "fields": STRATA_FIELDS,
                "description": "Engine MoE ottimizzato: expert caching, MTP e calibrazione automatica per GPU consumer."},
+    "extensa": {"name": "Extensa", "groups": EXTENSA_GROUPS, "fields": EXTENSA_FIELDS,
+                "description": "Engine C++/CUDA per Qwen4 NVFP4: expert su GPU, RAM e SSD, drafter DFlash2 e "
+                               "prefill molto veloce su GPU da 8 GB."},
 }
 
 
@@ -184,12 +247,23 @@ def local_selection(value: str) -> tuple[str, str] | None:
 
 
 def get_model(engine: str, mid: str) -> dict | None:
+    if engine == "extensa":
+        return extensa.get_model(mid)
     if engine == "strata" and mid.startswith(strata.MODEL_PREFIX):
         tag = mid.removeprefix(strata.MODEL_PREFIX)
         rows = strata.bridge("installed")["models"]
         row = next((row for row in rows if row["id"] == tag), None)
         return {**strata.catalog_model(row), "installed_only": True} if row else None
     return models_hub.get_model(mid)
+
+
+def _strata_profile(params: dict) -> dict:
+    result = dict(params)
+    # Il vecchio campo emetteva il flag solo per riserve diverse da zero.
+    if "vram_reserve_mib" in result:
+        legacy = result.pop("vram_reserve_mib")
+        result.setdefault("reserve_vram_mib", None if legacy in (None, 0) else legacy)
+    return result
 
 
 def profile(model_id: str | None, engine: str, model: dict | None = None) -> dict:
@@ -208,7 +282,8 @@ def profile(model_id: str | None, engine: str, model: dict | None = None) -> dic
     if model_id:
         saved = db.row("SELECT params FROM profiles WHERE model_id=? AND engine=?", (model_id, engine))
         if saved:
-            base.update(db.jloads(saved["params"], {}))
+            params = db.jloads(saved["params"], {})
+            base.update(_strata_profile(params) if engine == "strata" else params)
     return base
 
 
@@ -227,14 +302,21 @@ def _fmt(v: Any) -> str:
     return str(v)
 
 
+def launch_parameters(engine: str, params: dict[str, Any]) -> dict[str, Any]:
+    values = _strata_profile(params) if engine == "strata" else params
+    return {**defaults(engine), **values}
+
+
 def build_args(engine: str, params: dict[str, Any]) -> list[str]:
     """Converte i parametri della UI nei flag da riga di comando."""
     args: list[str] = []
-    p = {**defaults(engine), **(params or {})}
+    p = launch_parameters(engine, params or {})
     for f in ENGINES[engine]["fields"]:
         if not _active(f, p):
             continue
         v = p.get(f["key"])
+        if f.get("env"):
+            continue
         if f.get("raw"):
             if v:
                 args += shlex.split(str(v), posix=False)
@@ -247,13 +329,51 @@ def build_args(engine: str, params: dict[str, Any]) -> list[str]:
             elif v and f.get("set_flag"):
                 args += ["--set", f"{f['set_flag']}=1"]
             continue
-        if v is None or v == "" or ("omit" in f and v == f["omit"]):
+        if v is None or v == "" or ("omit" in f and v == f["omit"]) or f.get("launch") is False:
             continue
+        if f.get("scale"):
+            v = int(float(v) * f["scale"])
         if f.get("set_key"):
             args += ["--set", f"{f['set_key']}={_fmt(v)}"]
         elif f.get("flag"):
             args += [f["flag"], _fmt(v)]
     return args
+
+
+def build_env(engine: str, params: dict[str, Any]) -> dict[str, str]:
+    """Parametri che l'engine legge dalle variabili d'ambiente invece che dai flag."""
+    p = launch_parameters(engine, params or {})
+    out: dict[str, str] = {}
+    for f in ENGINES[engine]["fields"]:
+        if not f.get("env") or not _active(f, p):
+            continue
+        v = p.get(f["key"])
+        if f["type"] == "bool":
+            if v != f["default"]:
+                out[f["env"]] = "1" if v else "0"
+        elif v not in (None, "") and not ("omit" in f and v == f["omit"]):
+            out[f["env"]] = _fmt(v)
+    return out
+
+
+def has_lookup_table(model: dict) -> bool:
+    """Qwen4-35B-A3B reads a per-layer n-gram (PLE) table beside its weights; Strata's catalog gives its size."""
+    return bool(model.get("ngram_ssd")) or str((model.get("meta") or {}).get("architecture") or "").startswith("qwen4")
+
+
+def _moe_cache_auto(cmd: list[str]) -> bool:
+    return "--moe-cache-mib" in cmd and cmd[cmd.index("--moe-cache-mib") + 1:][:1] == ["auto"]
+
+
+def _mmproj_on_gpu_mib(cmd: list[str]) -> int:
+    """Il proiettore della visione occupa VRAM se non è tenuto sulla CPU: va tolto dallo spazio per la cache."""
+    for flag in ("-mm", "--mmproj"):
+        if flag in cmd and "--no-mmproj-offload" not in cmd:
+            try:
+                return Path(cmd[cmd.index(flag) + 1]).stat().st_size // (1024 * 1024)
+            except (OSError, IndexError):
+                return 0
+    return 0
 
 
 def command_for(engine: str, model: dict | None, params: dict[str, Any], for_preview: bool = False) -> list[str]:
@@ -275,13 +395,36 @@ def command_for(engine: str, model: dict | None, params: dict[str, Any], for_pre
             raise RuntimeError("Strata non è installato. Installalo dalla pagina Engine.")
         cmd = [binary, "launch", "--no-tui", "--yes", "--access", "local", "--port", str(port), "--no-api-key"]
         p = dict(params or {})
+        if model and not has_lookup_table(model):
+            p.update((f["key"], None) for f in STRATA_FIELDS if f.get("requires") == "ngram")
         if model and model.get("strata_catalog"):
             p.update(family=model["family"], model=model["variant"], preset="")
         elif model:
             # Keep the selected variant unambiguous. Strata inspects its sibling shards.
             cmd += ["--model-path", model["path"]]
             p["family"], p["model"] = "", ""
-        cmd += [*build_args("strata", p), "--feed", strata.installed_feed()]
+        cmd += build_args("strata", p)
+        if model and has_lookup_table(model):
+            try:
+                cmd += strata.ple_args(model, p.get("ple_table") or None)
+            except ValueError:
+                if not for_preview:
+                    raise
+                cmd += ["--set", "ple-gguf=<tabella Q8 da scaricare>"]
+        cmd += ["--feed", strata.installed_feed()]
+        return cmd
+    if engine == "extensa":
+        binary = extensa.find_binary() or ("extensa" if for_preview else None)
+        if not binary:
+            raise RuntimeError("Extensa non trovato. Indica il percorso di extensa.exe in Impostazioni > Engine.")
+        if not model:
+            raise RuntimeError("Scegli un modello Extensa.")
+        p = launch_parameters("extensa", params)
+        cmd = [binary, "serve", model["path"]]
+        if p.get("dflash") and model.get("draft"):
+            cmd += ["--dflash", model["draft"]]
+        cmd += build_args("extensa", p)
+        cmd += ["--host", "127.0.0.1", "--port", str(port), "--model-name", model["id"]]
         return cmd
     raise ValueError(f"Engine sconosciuto: {engine}")
 
@@ -290,9 +433,9 @@ def preview(engine: str, model: dict | None, params: dict[str, Any]) -> str:
     try:
         cmd = command_for(engine, model, params, for_preview=True)
     except Exception:
-        exe = "llama-server" if engine == "llamacpp" else "strata launch"
+        exe = {"llamacpp": "llama-server", "strata": "strata launch", "extensa": "extensa serve"}.get(engine, engine)
         cmd = [exe, *(["-m", model["path"]] if model and engine == "llamacpp" else []), *build_args(engine, params)]
-    parts = []
+    parts = [f"{k}={v}" for k, v in build_env(engine, params).items()]
     for c in cmd:
         parts.append(f'"{c}"' if (" " in c or c == "") else c)
     return " ".join(parts)
@@ -321,9 +464,12 @@ def cuda_dll_dirs(binary: str) -> list[str]:
     return dirs
 
 
-def engine_env(binary: str) -> dict[str, str]:
+def engine_env(binary: str, engine: str = "llamacpp", params: dict[str, Any] | None = None) -> dict[str, str]:
     env = dict(os.environ)
-    if os.name == "nt":
+    if engine == "extensa":
+        env["PATH"] = os.pathsep.join(extensa.runtime_dirs(binary)) + os.pathsep + env.get("PATH", "")
+        env.update(build_env("extensa", params or {}))
+    elif os.name == "nt":
         env["PATH"] = ";".join(cuda_dll_dirs(binary)) + ";" + env.get("PATH", "")
     return env
 
@@ -340,6 +486,10 @@ LOAD_STAGES = [
     ("n_slots", 0.92, "Avvio del server"),
     ("model loaded", 0.97, "Quasi pronto"),
     ("listening on", 0.99, "Quasi pronto"),
+    # Extensa
+    ("loading DFlash2 drafter", 0.04, "Caricamento del drafter"),
+    ("for OpenAI server", 0.08, "Caricamento dei pesi"),
+    ("ready: dense=", 0.97, "Quasi pronto"),
 ]
 _LOAD_TIMES = DATA_DIR / "load_times.json"
 
@@ -395,6 +545,11 @@ class EngineManager:
         info: dict[str, Any] = {}
         try:
             async with httpx.AsyncClient(timeout=4) as c:
+                if self.state.get("engine") == "extensa":
+                    health = (await c.get(f"http://127.0.0.1:{port}/health")).json()
+                    info["n_ctx"] = health.get("max_ctx")
+                    info["served_id"] = health.get("model")
+                    return info
                 r = await c.get(f"http://127.0.0.1:{port}/props")
                 if r.status_code == 200:
                     j = r.json()
@@ -498,11 +653,20 @@ class EngineManager:
         await self._stop_locked()
         self.logs.clear()
         self._log("$ " + preview(engine, model, params))
+        if engine == "llamacpp" and _moe_cache_auto(cmd):
+            # Misurata adesso, con il modello precedente già scaricato: la VRAM libera è quella vera.
+            self._log("[lumen] Misuro la VRAM per la cache expert automatica…")
+            cmd, note = await asyncio.to_thread(moe_auto.resolve, cmd, (model or {}).get("meta") or {},
+                                                engine_env(cmd[0], engine, params), _mmproj_on_gpu_mib(cmd))
+            if note:
+                self._log(note)
+            self._log("$ " + subprocess.list2cmdline(cmd))
         self.state = {
             "status": "starting", "engine": engine, "port": port, "started_at": time.time(),
             "model_id": model["id"] if model else None,
             "model_name": model["name"] if model else (params.get("model") or params.get("family") or "Strata"),
             "reasoning": (model.get("meta") or {}).get("reasoning") if model else None,
+            "vision": bool(model.get("vision") or model.get("mmproj")) if model else None,
             "size": model.get("size") if model else None,
             "catalog": [model["family"], model["variant"]] if model and model.get("strata_catalog") else None,
             "params": params, "error": None,
@@ -511,7 +675,7 @@ class EngineManager:
             self.proc = subprocess.Popen(
                 strata.argv(cmd[0], *cmd[1:]) if engine == "strata" else cmd,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                creationflags=CREATE_NO_WINDOW, cwd=str(Path(cmd[0]).parent), env=engine_env(cmd[0]),
+                creationflags=CREATE_NO_WINDOW, cwd=str(Path(cmd[0]).parent), env=engine_env(cmd[0], engine, params),
             )
         except Exception as e:
             self.state.update(status="error", error=str(e))
@@ -539,6 +703,8 @@ class EngineManager:
             if await self._health(port):
                 info = await self._props(port)
                 self.state.update(status="ready", ready_at=time.time(), **info)
+                if engine == "strata":
+                    self.state["diagnostics"] = await asyncio.to_thread(strata.diagnose, list(self.logs))
                 mid = self.state.get("model_id")
                 if mid:
                     times = _load_times()
@@ -551,9 +717,10 @@ class EngineManager:
                 return
             # llama-server terminato prima di essere pronto = errore.
             # strata launch --no-tui termina dopo aver avviato il server: per lui aspettiamo l'health.
-            if proc and proc.poll() is not None and engine == "llamacpp":
+            if proc and proc.poll() is not None and engine in ("llamacpp", "extensa"):
                 tail = "\n".join(list(self.logs)[-12:])
-                self.state.update(status="error", error=f"llama-server si è chiuso (codice {proc.returncode}).\n{tail}")
+                name = "llama-server" if engine == "llamacpp" else "Extensa"
+                self.state.update(status="error", error=f"{name} si è chiuso (codice {proc.returncode}).\n{tail}")
                 return
             if proc and proc.poll() not in (None, 0) and engine == "strata":
                 tail = "\n".join(list(self.logs)[-12:])
@@ -609,7 +776,9 @@ class EngineManager:
                     stage, label = pct, lab
         expected = _load_times().get(self.state.get("model_id") or "")
         if not expected:
-            expected = 4 + (self.state.get("size") or 0) / 2**30 * 1.2  # ~1 GB/s dal disco
+            # ~1 GB/s dal disco; Extensa legge solo i pesi densi e gli expert (la tabella PLE resta sull'SSD)
+            rate = 0.6 if self.state.get("engine") == "extensa" else 1.2
+            expected = 4 + (self.state.get("size") or 0) / 2**30 * rate
         by_time = min(0.95, elapsed / max(1.0, expected))
         pct = max(stage, by_time) if stage < 0.78 else stage
         return {"pct": round(min(0.99, pct), 3), "stage": label, "elapsed": round(elapsed, 1),

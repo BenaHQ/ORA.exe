@@ -1,0 +1,44 @@
+<!doctype html><html lang="it"><meta charset="utf-8"><title>Moduli di prova</title>
+<!-- Fase 2: azioni dell'agente. Ogni clic vero su qualunque elemento viene registrato dal server (/hit),
+     così una prova può verificare che un'azione decaduta non abbia inviato nessun clic. -->
+<style>
+  body { font: 15px system-ui; margin: 24px; max-width: 640px }
+  label { display: block; margin: 10px 0 4px } input, textarea, select { font: inherit; width: 100%; padding: 6px }
+  .row { display: flex; gap: 10px; margin: 14px 0 } button { font: inherit; padding: 8px 14px }
+  #cover-wrap { position: relative; display: inline-block } #cover { position: absolute; inset: -4px; background: rgba(200,0,0,.25) }
+  [contenteditable] { border: 1px solid #999; padding: 6px; min-height: 1.4em }
+  #log { margin-top: 18px; padding: 10px; background: #f3f3f3; white-space: pre-wrap; font: 13px ui-monospace, monospace }
+</style>
+<h1>Moduli di prova</h1>
+<form id="f" onsubmit="event.preventDefault(); say('modulo inviato: ' + JSON.stringify(Object.fromEntries(new FormData(this))))">
+  <label for="vuoto">Campo vuoto</label><input id="vuoto" name="vuoto">
+  <label for="pieno">Campo con testo</label><input id="pieno" name="pieno" value="testo da sostituire">
+  <label for="area">Area di testo</label><textarea id="area" name="area">riga uno
+riga due</textarea>
+  <label>Testo modificabile</label><div id="ce" contenteditable="true">contenuto iniziale</div>
+  <label for="ctrl">Campo controllato (come React)</label><input id="ctrl" name="ctrl">
+  <label for="sel">Città</label><select id="sel" name="sel"><option value="">—</option><option value="mi">Milano</option><option value="to">Torino</option></select>
+  <div class="row">
+    <button id="invia" type="submit">Invia</button>
+    <button id="spento" type="button" disabled>Disabilitato</button>
+    <span id="cover-wrap"><button id="coperto" type="button">Coperto</button><span id="cover"></span></span>
+    <button id="sostituito" type="button">Sostituito</button>
+  </div>
+</form>
+<p><a id="lenta" href="/slow?s=20">Pagina lenta</a></p>
+<div id="log"></div>
+<script>
+  const say = (t) => { document.getElementById('log').textContent += t + '\n' }
+  // Registra ogni clic vero (anche su elementi senza azione) al server di prova
+  addEventListener('click', (e) => { if (e.isTrusted) fetch('/hit?what=' + encodeURIComponent((e.target.id || e.target.tagName) + '@' + location.pathname), { cache: 'no-store' }) }, true)
+  // Campo controllato: lo stato "vero" sta in una variabile e il valore mostrato viene riscritto, come in React
+  let state = ''
+  const ctrl = document.getElementById('ctrl')
+  ctrl.addEventListener('input', () => { state = ctrl.value; queueMicrotask(() => { ctrl.value = state }) })
+  // ?sostituisci=N: dopo N secondi il pulsante viene sostituito da uno nuovo con lo stesso testo
+  const n = +new URLSearchParams(location.search).get('sostituisci')
+  if (n) setTimeout(() => { const old = document.getElementById('sostituito'); const b = old.cloneNode(true); b.textContent = 'Sostituito'; old.replaceWith(b) }, n * 1000)
+  document.getElementById('sostituito').onclick = () => say('clic su Sostituito')
+  document.getElementById('coperto').onclick = () => say('clic su Coperto')
+</script>
+</html>

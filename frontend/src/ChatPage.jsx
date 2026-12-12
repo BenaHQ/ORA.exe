@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  BookOpen, CalendarClock, Check, SquareTerminal, ChevronDown, ChevronRight, CircleAlert, Copy, FileCode, GitBranch, Globe, LoaderCircle,
-  MemoryStick, Minimize2, Monitor, PanelRight, Pencil, Plug, RefreshCw, Shield, ShieldCheck, Sparkles, Wrench, X,
-  Lightbulb, Code, Search, ArrowLeft, ArrowRight, FileText, History, Image as ImageIcon, Link2, ListChecks, Trash2,
-  SquarePen, SearchCheck, FolderOpen, Download, AppWindow,
+  BookOpen, CalendarClock, CalendarDays, Check, SquareTerminal, ChevronDown, ChevronRight, CircleAlert, Copy, FileCode, GitBranch, Globe, LoaderCircle,
+  MemoryStick, Minimize2, Monitor, PanelRight, Pencil, Plug, RefreshCw, Server, Shield, Sparkles, Wrench, X,
+  Lightbulb, Code, Search, FileText, History, Image as ImageIcon, Link2, ListChecks, Trash2,
+  SquarePen, SearchCheck, FolderOpen, Download, AppWindow, Sheet, Presentation, FileDown, Mail, MoreHorizontal, ScrollText,
 } from 'lucide-react'
 import { useApp } from './store'
 import { api, submitChatTurn } from './api'
@@ -12,10 +12,12 @@ import ActivityPanel, { DocumentSourceDialog, WorkspaceFileDialog, gitReviewProm
 import OpenInMenu from './OpenInMenu'
 import TerminalPanel from './TerminalPanel'
 import { ScheduleEditor } from './SchedulesPage'
-import { GuardBadge, GuardOpinion } from './GuardPanel'
+import { GuardBadge } from './GuardPanel'
+import Approval from './ToolApproval'
+import RemoteJobsDialog from './RemoteJobsDialog'
 import Markdown from './Markdown'
-import ModelPicker, { EnginePill, loadModel } from './ModelPicker'
-import { Slider, Switch, LogoMark, Modal, ProviderIcon } from './ui'
+import ModelPicker, { loadModel } from './ModelPicker'
+import { Slider, Switch, LogoMark, Modal, ProviderIcon, Popover, ResizeHandle, useStoredSize } from './ui'
 import { apiSelection } from './endpoints'
 import useChatTurns from './useChatTurns'
 import { archiveAssetUrl, indexChatSources } from './chatSources'
@@ -26,16 +28,21 @@ import ChatContextDialog from './ChatContextDialog'
 import QueuedTurnsDialog from './QueuedTurnsDialog'
 import { ChatExportDialog } from './ChatArchiveDialogs'
 import ArtifactPanel, { useArtifacts } from './ArtifactPanel'
+import BrowserPanel from './BrowserPanel'
+import { inShell, queueAgentOpen } from './NativeBrowser'
+import { listen } from '@tauri-apps/api/event'
+import { OFFICE_FILE } from './OfficePreview'
 import { contextInput, formatContextNumber, savedContext } from './contextUsage'
 import QuestionCard, { QuestionReceipt } from './QuestionCard'
-import { engineLabel, isChatModel, localSelection, localValue } from './localModels'
+import { engineLabel, engineListLoaded, findLocalModel, isChatModel, localSelection, localValue } from './localModels'
 
 const TOOL_ICONS = {
-  web_search: Search, fetch_url: Globe, knowledge_search: BookOpen, memory_save: MemoryStick, memory_search: MemoryStick,
+  web_search: Search, fetch_url: Globe, knowledge_search: BookOpen, memory_read: MemoryStick, memory_search: MemoryStick, memory_write: MemoryStick, memory_append: MemoryStick, memory_replace: MemoryStick, memory_delete: MemoryStick,
   load_skill: Sparkles, list_files: FileCode, read_file: FileCode, write_file: Pencil, run_python: Code,
   browser_open: Monitor, browser_snapshot: Monitor, browser_click: Monitor, browser_type: Monitor, browser_scroll: Monitor,
   delete_file: Trash2,
-  generate_image: ImageIcon,
+  generate_image: ImageIcon, create_document: FileText, create_spreadsheet: Sheet, create_presentation: Presentation, export_pdf: FileDown,
+  edit_spreadsheet: Sheet, fill_template: FileText, template_fields: FileText, create_email_draft: Mail, create_calendar_event: CalendarDays, edit_document: FileText, document_outline: FileText, compare_documents: FileText, compare_spreadsheets: Sheet, edit_presentation: Presentation, edit_pdf: FileText, combine_pdfs: FileText, split_pdf: FileText, pdf_form_fields: FileText,
   commandExecution: Code, fileChange: Pencil, mcpToolCall: Plug, webSearch: Globe,
 }
 const CLI_TOOL_LABELS = { commandExecution: 'Comando', fileChange: 'Modifica file', mcpToolCall: 'Chiamata MCP', webSearch: 'Ricerca web' }
@@ -85,44 +92,6 @@ function ToolCard({ name, label, args, status, result, duration, guard, messageI
         {result != null && (open ? <ChevronDown size={14} className="muted" /> : <ChevronRight size={14} className="muted" />)}
       </div>
       {open && result != null && <div className="tool-body">{result}</div>}
-    </div>
-  )
-}
-
-function ApprovalArgs({ args }) {
-  // Mostra il codice o il contenuto come testo leggibile; gli altri argomenti come righe chiave/valore.
-  const body = args.code ?? args.content
-  const files = Array.isArray(args.file) ? args.file : null
-  const rest = Object.entries(args).filter(([k]) => k !== 'code' && k !== 'content' && (!files || k !== 'file'))
-  return (
-    <>
-      {files?.length > 0 && <ul className="approval-files">{files.map((file, index) => (
-        <li key={index}><code>{file}</code></li>
-      ))}</ul>}
-      {rest.length > 0 && <div className="approval-kv">{rest.map(([k, v]) => (
-        <div key={k}><span className="muted">{k}</span> <code>{typeof v === 'string' ? v : JSON.stringify(v)}</code></div>))}</div>}
-      {body != null && <pre>{String(body)}</pre>}
-    </>
-  )
-}
-
-function Approval({ ap, onDecide }) {
-  const deletion = ap.name === 'delete_file'
-  return (
-    <div className="approval">
-      <div className="row" style={{ fontWeight: 600 }}><Shield size={16} style={{ color: 'var(--warning)' }} />
-        {deletion ? 'Eliminare questo file?' : ap.provider === 'codex' ? `Codex · ${ap.label}` : `Il modello vuole usare: ${ap.label}`}</div>
-      {deletion ? <code className="approval-path">{ap.args.path}</code> : <ApprovalArgs args={ap.args || {}} />}
-      <GuardOpinion g={ap.guard} />
-      <div className="row">
-        {deletion
-          ? <button className="btn sm danger" onClick={() => onDecide('allow')}><Trash2 size={14} /> Elimina file</button>
-          : <button className="btn primary sm" onClick={() => onDecide('allow')}><Check size={14} />
-            {ap.single_use ? 'Consenti una volta' : 'Consenti'}
-          </button>}
-        {!ap.single_use && <button className="btn sm" onClick={() => onDecide('always')}><ShieldCheck size={14} /> Consenti sempre</button>}
-        <button className="btn sm danger" onClick={() => onDecide('deny')}><X size={14} /> Nega</button>
-      </div>
     </div>
   )
 }
@@ -269,7 +238,7 @@ function Thread({ chatId, messages, live, onApprove, onReply, onRegenerate, onEd
       flush(m.id)
       out.push(<div key={m.id} {...messageNode(m.id)}><div className="row" style={{ flexWrap: 'wrap' }}>
         {m.meta.artifacts.map((file) => <button key={file.path} className="btn sm" title={file.path}
-          onClick={() => onOpenFile(file)}><ImageIcon size={15} /> {file.name}</button>)}
+          onClick={() => onOpenFile(file)}>{file.kind === 'image' ? <ImageIcon size={15} /> : <FileText size={15} />} {file.name}</button>)}
       </div></div>)
       return
     }
@@ -287,6 +256,7 @@ function Thread({ chatId, messages, live, onApprove, onReply, onRegenerate, onEd
     const turnId = sourceIndex.byAnswer.get(m.id)
     const currentSources = sourceIndex.byTurn.get(turnId)
     const sourcesCount = currentSources?.size || 0
+    const researchCount = sourceIndex.researchByTurn.get(turnId)?.length || 0
     out.push(
       <div key={m.id} {...messageNode(m.id)}>
         <Reasoning text={m.reasoning} />
@@ -297,8 +267,8 @@ function Thread({ chatId, messages, live, onApprove, onReply, onRegenerate, onEd
           <div className="msg-tools">
             <CopyBtn text={m.content} />
             {!streaming && <button className="icon-btn sm" title="Crea ramo da qui" onClick={() => onBranch(m)}><GitBranch size={14} /></button>}
-            {sourcesCount > 0 && <button className="btn sm ghost" onClick={() => onSources(turnId)}>
-              <Link2 size={14} /> Fonti · {sourcesCount}
+            {(sourcesCount > 0 || researchCount > 0) && <button className="btn sm ghost" onClick={() => onSources(turnId)}>
+              <Link2 size={14} /> {sourcesCount ? `Fonti · ${sourcesCount}` : `Ricerche web · ${researchCount}`}
             </button>}
             {m === lastAssistant && lastUserIndex >= 0 && i > lastUserIndex && !streaming &&
               <button className="icon-btn sm" title="Rigenera" onClick={onRegenerate}><RefreshCw size={14} /></button>}
@@ -415,9 +385,9 @@ function SettingsPanel({ onClose, context, chatId, onContext }) {
         <button className="btn sm ghost" style={{ marginTop: 4 }} onClick={() => setOptions({ sampling: { temperature: 0.7, top_p: 0.95, top_k: 40, min_p: 0.05, repeat_penalty: 1, presence_penalty: 0, max_tokens: 0 } })}>Ripristina default</button>
       </div>}
       <div className="sp-section">
-        <h5>Prompt di sistema</h5>
-        <textarea className="textarea" rows={6} value={options.system_prompt || ''} placeholder="Istruzioni aggiuntive per tutte le chat…"
-          onChange={(e) => setOptions({ system_prompt: e.target.value })} />
+        <h5>Istruzioni</h5>
+        <div className="tiny muted">Le istruzioni globali e di progetto si scrivono in Conoscenza › Memoria.</div>
+        <button className="btn sm" style={{ marginTop: 6 }} onClick={() => nav('/memory')}><ScrollText size={13} /> Apri le istruzioni</button>
       </div>
       <div className="sp-section">
         <label className="row">
@@ -434,64 +404,44 @@ function SettingsPanel({ onClose, context, chatId, onContext }) {
   )
 }
 
-function BrowserPanel({ onClose, streaming }) {
-  const { toast } = useApp()
-  const [st, setSt] = useState({ open: false })
-  const [url, setUrl] = useState('')
-  const [busy, setBusy] = useState(false)
-  const refresh = useCallback(async (shot) => {
-    try { const s = shot ? await api.post('/api/browser/refresh') : await api.get('/api/browser'); setSt(s); if (s.url) setUrl(s.url) } catch { /* empty */ }
-  }, [])
-  useEffect(() => { api.get('/api/browser').then((s) => { setSt(s); if (s.url) setUrl(s.url) }) }, [])
-  useEffect(() => {
-    if (!streaming) return
-    const iv = setInterval(() => api.get('/api/browser').then((s) => { setSt(s); if (s.url) setUrl(s.url) }), 1500)
-    return () => clearInterval(iv)
-  }, [streaming])
-  const go = async () => {
-    if (!url.trim()) return
-    setBusy(true)
-    try { const s = await api.post('/api/browser/open', { url }); setSt(s); setUrl(s.url) } catch (e) { toast(e.message, 'error') }
-    setBusy(false)
-  }
+/** Contenitore dei pannelli a destra della chat: si allarga o si stringe trascinandone il bordo sinistro. */
+function PanelSlot({ id, children }) {
+  const [width, setWidth] = useStoredSize(`lumen-panel-w:${id}`)
+  const ref = useRef(null)
   return (
-    <div className="side-panel wide">
-      <div className="sp-head"><Monitor size={16} /><h4>Browser integrato</h4>
-        <button className="icon-btn sm" onClick={onClose}><X size={15} /></button></div>
-      <div className="browser-view">
-        <div className="browser-bar">
-          <button className="icon-btn sm" title="Indietro" onClick={async () => setSt(await api.post('/api/browser/back'))}><ArrowLeft size={14} /></button>
-          <button className="icon-btn sm" title="Aggiorna" onClick={() => refresh(true)}><RefreshCw size={14} /></button>
-          <input className="input" value={url} placeholder="Cerca o scrivi un indirizzo" onChange={(e) => setUrl(e.target.value)}
-            onKeyDown={(e) => { if (e.key === 'Enter') go() }} />
-          <button className="icon-btn sm" onClick={go}>{busy ? <LoaderCircle size={14} className="spin" /> : <ArrowRight size={14} />}</button>
-        </div>
-        <div className="browser-screen">
-          {st.screenshot
-            ? <img src={`data:image/jpeg;base64,${st.screenshot}`} alt="pagina" />
-            : <div className="empty" style={{ margin: 24, border: 0 }}><Monitor size={30} /><div>
-              {st.available === false ? 'Nessun Chrome o Edge trovato sul sistema.' : 'Apri una pagina, oppure attiva lo strumento Browser e chiedi al modello di navigare.'}</div></div>}
-        </div>
-        <div className="tiny faint" style={{ padding: '6px 12px' }}>Profilo separato dal tuo Chrome. Il modello non scrive mai nei campi password.</div>
-      </div>
+    <div ref={ref} className="panel-slot" style={width ? { width } : undefined} data-sized={width ? '' : undefined}>
+      <ResizeHandle edge="left" label="Ridimensiona il pannello" min={280}
+        max={() => Math.max(320, (ref.current?.parentElement?.getBoundingClientRect().width || window.innerWidth) - 380)}
+        getSize={() => ref.current?.getBoundingClientRect().width || 400}
+        onResize={setWidth} onReset={() => setWidth(null)} />
+      {children}
     </div>
   )
 }
 
 /* ------------------------------------------------------------------ pagina */
-const SUGGESTIONS = [
-  { icon: Globe, text: 'Cerca le ultime novità su llama.cpp e riassumile', tools: ['web'] },
-  { icon: Code, text: 'Scrivi ed esegui uno script Python che calcola i primi 20 numeri primi', tools: ['files'] },
-  { icon: BookOpen, text: 'Spiegami la differenza tra KV cache q8_0 e f16', tools: [] },
-  { icon: Monitor, text: 'Apri wikipedia.org e dimmi qual è la voce in evidenza oggi', tools: ['browser'] },
-]
+function ChatMoreMenu({ onRemote, onVersions, onExport }) {
+  const [open, setOpen] = useState(false)
+  const run = (fn) => () => { setOpen(false); fn() }
+  return (
+    <div style={{ position: 'relative' }}>
+      <button className={`icon-btn sm chat-more-btn ${open ? 'on' : ''}`} data-tip="Altre azioni" aria-label="Altre azioni della chat" aria-haspopup="menu"
+        aria-expanded={open} onClick={() => setOpen(!open)}><MoreHorizontal size={15} /></button>
+      <Popover open={open} onClose={() => setOpen(false)} style={{ top: 32, left: 0, width: 240, padding: 6 }}>
+        <button className="menu-item" onClick={run(onVersions)}><History size={15} /> Versioni della chat</button>
+        <button className="menu-item" onClick={run(onExport)}><Download size={15} /> Esporta chat</button>
+        <button className="menu-item" onClick={run(onRemote)}><Server size={15} /> Attività remote</button>
+      </Popover>
+    </div>
+  )
+}
 
 export default function ChatPage({ chatId, projectId, jump }) {
   const app = useApp()
-  const { nav, options, setOptions, refreshChats, toast, engine, models, strataModels, providers, endpoints, loaded, projects } = app
+  const { nav, options, setOptions, refreshChats, toast, engine, models, providers, endpoints, loaded, projects } = app
   const remote = apiSelection(options.model, endpoints)
   const selection = localSelection(options.model)
-  const localModel = (selection?.engine === 'strata' ? strataModels : models).find((m) => m.id === selection?.modelId)
+  const localModel = findLocalModel(app, selection)
   const [panel, setPanel] = useState(null)
   // Il pannello aperto da solo durante un turno (piano, file modificati) può lasciare il posto all'anteprima.
   const autoPending = useRef(false)
@@ -506,6 +456,29 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const [sourceTurn, setSourceTurn] = useState(null)
   const [documentSource, setDocumentSource] = useState(null)
   const [selectedFile, setSelectedFile] = useState(null)
+  const [browserDoc, setBrowserDoc] = useState(null)
+  const [openFilesInBrowser, setOpenFilesInBrowser] = useState(true)
+  useEffect(() => { api.get('/api/browser/settings').then((s) => setOpenFilesInBrowser(s.open_files !== false)).catch(() => {}) }, [])
+  // Shell desktop: l'agente apre una pagina e nessuna scheda è visibile, quindi si apre il pannello del browser.
+  useEffect(() => {
+    if (!inShell) return
+    let off = null
+    listen('lumen-agent', ({ payload }) => {
+      if (payload?.kind !== 'open') return
+      queueAgentOpen(payload.url, payload.newTab)
+      setPanel('browser')
+    }).then((u) => { off = u })
+    return () => off?.()
+  }, [])
+  // Come in Unsloth: gli allegati supportati si aprono nel pannello accanto alla chat.
+  const openFile = (file) => {
+    const path = file?.path || ''
+    const viewable = /\.(pdf|txt|md|csv|png|jpe?g|gif|webp)$/i.test(path) || OFFICE_FILE.test(path)
+    if (openFilesInBrowser && viewable && !window.matchMedia('(max-width: 900px)').matches) {
+      setBrowserDoc(file)
+      setPanel('browser')
+    } else setSelectedFile(file)
+  }
   const [branchMessage, setBranchMessage] = useState(null)
   const [scheduleMessage, setScheduleMessage] = useState(null)
   const [terminalOpen, setTerminalOpen] = useState(false)
@@ -522,6 +495,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const [contextOpen, setContextOpen] = useState(false)
   const [queueOpen, setQueueOpen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
+  const [remotePrompt, setRemotePrompt] = useState(null)
   const [revisionSubmitting, setRevisionSubmitting] = useState(false)
   const [recoverySubmitting, setRecoverySubmitting] = useState(false)
   const [proposalId, setProposalId] = useState(null)
@@ -534,6 +508,10 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const [artifactPath, setArtifactPath] = useState(null)
   const seenArtifacts = useRef(null)
   useEffect(() => { panelAuto.current = autoPending.current; autoPending.current = false }, [panel])
+  useEffect(() => {
+    if (live?.approval?.surface === 'browser' && !window.matchMedia('(max-width: 900px)').matches) setPanelAuto('browser')
+  }, [live?.approval, setPanelAuto])
+  useEffect(() => { setBrowserDoc(null) }, [chatId])
   useEffect(() => {
     // Alla prima lettura registra i file già presenti; poi apre il pannello quando il modello ne crea o aggiorna uno.
     if (!loadedArtifacts) return
@@ -558,6 +536,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
   const sourceIndex = useMemo(() => indexChatSources(messages), [messages])
   const filteredSources = sourceIndex.byTurn.get(sourceTurn)
   const sources = filteredSources ? [...filteredSources.values()] : sourceIndex.all
+  const research = sourceIndex.researchByTurn.get(sourceTurn) ?? sourceIndex.research
   const openSources = (turnId) => {
     setSourceTurn(turnId)
     setActivityTab('sources')
@@ -587,11 +566,14 @@ export default function ChatPage({ chatId, projectId, jump }) {
   }, [jump, loading, target, showCompacted, toast])
 
   useEffect(() => {
+    if (chatId) return
     const f = () => {
-      const d = sessionStorage.getItem('lumen-draft')
-      if (d) { sessionStorage.removeItem('lumen-draft'); setEditText(d) }
+      try {
+        const d = sessionStorage.getItem('lumen-draft')
+        if (d) { sessionStorage.removeItem('lumen-draft'); setEditText(d) }
+      } catch { /* archivio del browser non disponibile */ }
     }
-    if (!chatId) f()
+    f()
     window.addEventListener('lumen-draft', f)
     return () => window.removeEventListener('lumen-draft', f)
   }, [chatId])
@@ -623,7 +605,7 @@ export default function ChatPage({ chatId, projectId, jump }) {
       toast('Carica un modello locale o scegline un altro dal selettore.', 'error')
       return false
     }
-    const inventoryReady = selection?.engine === 'strata' ? loaded.strataModels && !app.strataModelsError : loaded.models
+    const inventoryReady = engineListLoaded(app, selection?.engine) && !(selection?.engine === 'strata' && app.strataModelsError)
     const knownActive = selection && localValue(engine.engine, engine.model_id) === options.model
       && ['starting', 'ready'].includes(engine.status)
     if (selection && inventoryReady && !localModel && !knownActive) {
@@ -735,13 +717,18 @@ export default function ChatPage({ chatId, projectId, jump }) {
       { name: 'terminale', hint: 'Apri o chiudi il terminale (Ctrl+J)', icon: SquareTerminal, run: () => setTerminalOpen((v) => !v) },
       { name: 'file', hint: 'File della cartella di lavoro', icon: FolderOpen, run: () => openActivity('files') },
       { name: 'git', hint: 'Stato Git e commit', icon: GitBranch, run: () => openActivity('git') },
+      { name: 'remoto', arg: '[richiesta]', hint: 'Esegui su un’altra istanza Lumen', icon: Server,
+        run: (arg) => setRemotePrompt(arg || '') },
       { name: 'versioni', hint: 'Versioni della chat', icon: History, run: () => setVersionsOpen(true) },
       { name: 'esporta', hint: 'Esporta la chat (Markdown, JSON, ZIP)', icon: Download, run: () => setExportOpen(true) },
     ] : []),
   ]
 
   const context = live?.context ? { ...live.context, pending: true } : savedContext(messages)
-  const chatModels = models.filter(isChatModel)
+  const chatModels = [
+    ...app.extensaModels.filter((m) => !m.load_error).map((m) => ({ m, eid: 'extensa' })),
+    ...models.filter(isChatModel).map((m) => ({ m, eid: 'llamacpp' })),
+  ]
   const needModel = (options.model || 'local') === 'local' && engine.status === 'idle'
   const empty = messages.length === 0 && !live && !error && !recovered.length
 
@@ -750,26 +737,32 @@ export default function ChatPage({ chatId, projectId, jump }) {
       <div className={`chat-col ${terminalOpen && chat ? 'with-terminal' : ''}`}>
         <div className="topbar">
           <MobileSidebarToggle />
-          <ModelPicker restricted={restricted} />
-          <EnginePill />
+          <div className="chat-title">
+            {project && <button className="chat-title-project" onClick={() => nav(`/p/${project.id}`)} title="Apri il progetto">
+              <span className="project-swatch" style={{ background: project.color }} />{project.name}</button>}
+            {project && <span className="faint" aria-hidden="true">/</span>}
+            <h1 className="ellipsis">{chat?.title || 'Nuova chat'}</h1>
+            {chat && <ChatMoreMenu onRemote={() => setRemotePrompt('')} onVersions={() => setVersionsOpen(true)}
+              onExport={() => setExportOpen(true)} />}
+          </div>
           <div className="spacer" />
           {chat && <OpenInMenu chatId={chatId} compact />}
-          {chat && <button className={`icon-btn ${terminalOpen ? 'on' : ''}`} title="Terminale (Ctrl+J)" aria-label="Terminale" aria-pressed={terminalOpen}
-            onClick={() => setTerminalOpen((v) => !v)}><SquareTerminal size={17} /></button>}
-          {chat && <button className="icon-btn" title="Versioni della chat" aria-label="Versioni della chat"
-            onClick={() => setVersionsOpen(true)}><History size={17} /></button>}
-          {sourceIndex.all.length > 0 && <button className={`icon-btn ${panel === 'activity' && activityTab === 'sources' ? 'on' : ''}`}
-            title="Fonti della chat" onClick={() => openSources(null)}><Link2 size={17} /></button>}
-          {artifacts.length > 0 && <button className={`icon-btn ${panel === 'artifact' ? 'on' : ''}`} title="Anteprima delle pagine create"
-            aria-label="Anteprima delle pagine create" onClick={() => setPanel(panel === 'artifact' ? null : 'artifact')}><AppWindow size={17} /></button>}
-          <button className={`icon-btn ${panel === 'activity' ? 'on' : ''}`} title="Avanzamento, file e modifiche" onClick={() => setPanel(panel === 'activity' ? null : 'activity')}><ListChecks size={17} /></button>
-          <button className={`icon-btn ${panel === 'browser' ? 'on' : ''}`} title="Browser integrato" onClick={() => setPanel(panel === 'browser' ? null : 'browser')}><Monitor size={17} /></button>
-          <button className={`icon-btn ${panel === 'settings' ? 'on' : ''}`} title="Impostazioni chat" onClick={() => setPanel(panel === 'settings' ? null : 'settings')}><PanelRight size={17} /></button>
+          <div className="panel-bar" role="toolbar" aria-label="Pannelli della chat">
+            {(sourceIndex.all.length > 0 || sourceIndex.research.length > 0) && <button className={`pb-btn ${panel === 'activity' && activityTab === 'sources' ? 'on' : ''}`}
+              title="Fonti della chat" onClick={() => openSources(null)}><Link2 size={15} /><span className="pb-label">Fonti</span></button>}
+            <button className={`pb-btn ${panel === 'activity' && !(activityTab === 'sources') ? 'on' : ''}`} title="Avanzamento, file e modifiche"
+              onClick={() => setPanel(panel === 'activity' ? null : 'activity')}><ListChecks size={15} /><span className="pb-label">Attività</span></button>
+            {artifacts.length > 0 && <button className={`pb-btn ${panel === 'artifact' ? 'on' : ''}`} title="Anteprima delle pagine create"
+              aria-label="Anteprima delle pagine create" onClick={() => setPanel(panel === 'artifact' ? null : 'artifact')}><AppWindow size={15} /></button>}
+            {chat && <button className={`pb-btn ${terminalOpen ? 'on' : ''}`} title="Terminale (Ctrl+J)" aria-label="Terminale" aria-pressed={terminalOpen}
+              onClick={() => setTerminalOpen((v) => !v)}><SquareTerminal size={15} /></button>}
+            <button className={`pb-btn ${panel === 'browser' ? 'on' : ''}`} title="Browser integrato" aria-label="Browser integrato"
+              onClick={() => setPanel(panel === 'browser' ? null : 'browser')}><Monitor size={15} /></button>
+            <button className={`pb-btn ${panel === 'settings' ? 'on' : ''}`} title="Impostazioni chat" aria-label="Impostazioni chat"
+              onClick={() => setPanel(panel === 'settings' ? null : 'settings')}><PanelRight size={15} /></button>
+          </div>
         </div>
         {restricted && <div className="branch-origin row tiny muted"><Shield size={14} /> Permessi cartella attivi</div>}
-        {options.planning === true && <div className="branch-origin row tiny muted">
-          <ListChecks size={14} /> Modalità Piano · Strumenti di consultazione
-        </div>}
         {chat?.meta?.scheduled_task && <div className="branch-origin row tiny muted">
           <CalendarClock size={14} />
           <button className="btn sm ghost ellipsis" onClick={() => nav('/schedules')} title="Apri le attività pianificate">
@@ -804,31 +797,24 @@ export default function ChatPage({ chatId, projectId, jump }) {
                 <div className="card pad" style={{ textAlign: 'left', marginBottom: 18 }}>
                   <div className="row" style={{ marginBottom: 10, fontWeight: 600 }}><CircleAlert size={16} style={{ color: 'var(--warning)' }} /> Nessun modello caricato</div>
                   <div className="col">
-                    {chatModels.slice(0, 4).map((m) => (
-                      <div key={m.id} className="row">
-                        <ProviderIcon id="local" size={26} />
-                        <div className="grow ellipsis small" style={{ fontWeight: 500 }}>{m.name}</div>
+                    {chatModels.slice(0, 4).map(({ m, eid }) => (
+                      <div key={`${eid}:${m.id}`} className="row">
+                        <ProviderIcon id={eid} size={26} />
+                        <div className="grow ellipsis small" style={{ fontWeight: 500 }}>{m.name}
+                          <span className="faint" style={{ fontWeight: 400 }}> · {engineLabel(eid)}{m.quant ? ` · ${m.quant}` : ''}</span></div>
                         {m.is_moe && <span className="badge violet">MoE</span>}
-                        <button className="btn sm primary" onClick={() => loadModel(app, m)}>Carica</button>
+                        <button className="btn sm primary" onClick={() => loadModel(app, m, eid)}>Carica</button>
                       </div>
                     ))}
                   </div>
                 </div>
               )}
-              <div className="suggestions">
-                {SUGGESTIONS.map((s) => (
-                  <div key={s.text} className="suggestion" onClick={() => {
-                    if (s.tools.length) setOptions((o) => ({ ...o, tools: [...new Set([...(o.tools || []), ...s.tools])] }))
-                    setEditText(s.text)
-                  }}><s.icon size={16} />{s.text}</div>
-                ))}
-              </div>
             </div>
           ) : (
             <div className="thread-inner">
               <Thread chatId={chatId} messages={messages} live={live} streaming={streaming} onApprove={approve} onReply={replyInput} onRegenerate={regenerate}
                 onEdit={edit} onBranch={setBranchMessage} onSchedule={setScheduleMessage} sourceIndex={sourceIndex} onSources={openSources} onDocument={setDocumentSource}
-                onOpenFile={setSelectedFile} showCompacted={showCompacted} onToggleCompacted={() => setShowCompacted((open) => !open)} jump={jump} />
+                onOpenFile={openFile} showCompacted={showCompacted} onToggleCompacted={() => setShowCompacted((open) => !open)} jump={jump} />
               {!streaming && !error && !recovered.some((item) => item.can_resume && item.user_message_id && !item.revision)
                 && messages.at(-1)?.role === 'user' && <div className="msg">
                 <button className="btn sm" onClick={() => send('', [])}>Genera risposta</button>
@@ -850,30 +836,34 @@ export default function ChatPage({ chatId, projectId, jump }) {
           )}
         </div>
         <div className="composer-wrap">
-          <Composer onSend={send} onStop={stop} streaming={streaming} blocked={loading || revising || revisionSubmitting}
+          <Composer modelPicker={<ModelPicker restricted={restricted} placement="composer" />} onSend={send} onStop={stop} streaming={streaming} blocked={loading || revising || revisionSubmitting}
             onQueue={queue.items.length ? () => setQueueOpen(true) : undefined}
-            onContext={chat ? () => setContextOpen(true) : undefined}
+            onContext={chat ? (rect) => setContextOpen((o) => o ? false : rect || true) : undefined}
             placeholder={live?.input ? 'Il turno aspetta la risposta nella scheda della domanda…'
               : revising ? 'Scrivi un messaggio da inviare dopo la risposta…' : undefined}
             autoFocus={!jump} initial={editText} chatId={chatId} projectId={chat?.project_id || projectId} context={context} queued={queue.count} commands={commands} />
-          <div className="composer-hint">Invio per inviare · Maiusc+Invio a capo · @ per citare un file · / per comandi e skill · trascina qualsiasi file</div>
         </div>
         {terminalOpen && chat && <TerminalPanel chatId={chatId} onClose={() => setTerminalOpen(false)} />}
       </div>
-      {panel === 'settings' && <SettingsPanel onClose={() => setPanel(null)} context={context} chatId={chatId} onContext={() => setContextOpen(true)} />}
-      {panel === 'activity' && <ActivityPanel chatId={chatId} plan={plan} running={streaming} tick={tick} tab={activityTab}
+      {panel === 'settings' && <PanelSlot id="settings"><SettingsPanel onClose={() => setPanel(null)} context={context} chatId={chatId} onContext={() => setContextOpen(true)} /></PanelSlot>}
+      {panel === 'activity' && <PanelSlot id="activity"><ActivityPanel chatId={chatId} plan={plan} running={streaming} tick={tick} tab={activityTab}
         setTab={(tab) => { setActivityTab(tab); setSourceTurn(null) }} onClose={() => setPanel(null)}
-        sources={sources} filtered={Boolean(filteredSources)} onShowAll={() => setSourceTurn(null)} onDocument={setDocumentSource}
-        onReview={async (text) => { const ok = await send(text, []); if (ok) toast('Richiesta inviata al modello'); return ok }} />}
+        sources={sources} research={research} filtered={Boolean(filteredSources)} onShowAll={() => setSourceTurn(null)} onDocument={setDocumentSource}
+        onReview={async (text) => { const ok = await send(text, []); if (ok) toast('Richiesta inviata al modello'); return ok }} /></PanelSlot>}
       {documentSource && <DocumentSourceDialog source={documentSource} chatId={chatId} onClose={() => setDocumentSource(null)}
         onOpenFile={(file) => { setDocumentSource(null); setSelectedFile(file) }} />}
       {selectedFile && <WorkspaceFileDialog chatId={chatId} file={selectedFile} onClose={() => setSelectedFile(null)} />}
-      {panel === 'artifact' && chat && <ArtifactPanel chatId={chatId} items={artifacts} selected={artifactPath} onSelect={setArtifactPath}
-        tick={tick} onClose={() => setPanel(null)} />}
-      {panel === 'browser' && <BrowserPanel onClose={() => setPanel(null)} streaming={streaming} />}
+      {panel === 'artifact' && chat && <PanelSlot id="artifact"><ArtifactPanel chatId={chatId} items={artifacts} selected={artifactPath} onSelect={setArtifactPath}
+        tick={tick} onClose={() => setPanel(null)} /></PanelSlot>}
+      {panel === 'browser' && <PanelSlot id="browser"><BrowserPanel chatId={chatId} onClose={() => setPanel(null)} streaming={streaming} approval={live?.approval}
+        onApprove={approve} onStop={stop} doc={browserDoc} onCloseDoc={() => setBrowserDoc(null)} /></PanelSlot>}
       {review && <Modal title="Avvia esecuzione" className="modal-fixed-actions" width={690}
         onClose={() => { if (!executingProposal) setProposalId(null) }} footer={<>
           <button className="btn" disabled={executingProposal} onClick={() => setProposalId(null)}>Annulla</button>
+          <button className="btn" disabled={executingProposal} onClick={() => {
+            setRemotePrompt(review.content)
+            setProposalId(null)
+          }}>Esegui sul remoto</button>
           <button className="btn primary" disabled={executingProposal || streaming} onClick={executeProposal}>
             {executingProposal && <LoaderCircle size={14} className="spin" />} Esegui il piano
           </button>
@@ -890,9 +880,11 @@ export default function ChatPage({ chatId, projectId, jump }) {
         onChange={(content) => setDraft((previous) => ({ ...previous, content }))} onSubmit={submitEdit} />}
       {versionsOpen && <ChatVersionsDialog chatId={chatId} running={streaming} onClose={() => setVersionsOpen(false)}
         onRestored={() => { setVersionsOpen(false); setSubmittedDraft(null); stick.current = true; observe(true); toast('Versione ripristinata') }} />}
-      {contextOpen && chat && <ChatContextDialog chat={chat} messages={messages} context={context} running={streaming}
+      {contextOpen && chat && <ChatContextDialog chat={chat} messages={messages} context={context} running={streaming} anchor={contextOpen === true ? null : contextOpen}
         onClose={() => setContextOpen(false)} onChanged={() => observe()} />}
       {exportOpen && chat && <ChatExportDialog chatId={chatId} onClose={() => setExportOpen(false)} />}
+      {remotePrompt !== null && chat && <RemoteJobsDialog chatId={chatId} initialPrompt={remotePrompt} onClose={() => setRemotePrompt(null)}
+        onOpenFile={(file) => { setRemotePrompt(null); setSelectedFile(file) }} />}
       {queueOpen && <QueuedTurnsDialog chatId={chatId} items={queue.items} onClose={() => setQueueOpen(false)} />}
     </div>
   )

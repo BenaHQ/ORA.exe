@@ -1,19 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   BookOpen, Check, Copy, FileText, Folder, LoaderCircle, MemoryStick, MessageSquare, Pencil, Plug, Plus, RefreshCw,
-  Search, Settings, Shield, ShieldAlert, ShieldCheck, ShieldQuestion, Sparkles, Trash2, Upload, Download, Terminal,
+  Settings, Shield, ShieldAlert, ShieldCheck, ShieldQuestion, Sparkles, Trash2, Upload, Download, Terminal,
 } from 'lucide-react'
 import { useApp } from './store'
 import { api, fmtBytes, timeAgo, submitChatTurn } from './api'
 import { Field, Loading, Modal, ProviderIcon, Seg, Switch } from './ui'
 import Composer from './Composer'
+import { forgetComposerDraft } from './composerDrafts'
 import { ProjectModal } from './Sidebar'
 import GuardPanel from './GuardPanel'
+import BrowserSettings from './BrowserSettings'
 import EndpointSettings from './EndpointSettings'
 import SearchSettings from './SearchSettings'
-import { localValue } from './localModels'
-import { originalDocumentUrl, sourceLocation } from './chatSources'
-import DocumentMedia from './DocumentMedia'
+import OfficeSettings from './OfficeSettings'
+import { isChatModel, localValue } from './localModels'
+import { originalDocumentUrl } from './chatSources'
+import KnowledgeSearch from './KnowledgeSearch'
 import { notificationsEnabled, notificationsSupported, setNotificationsEnabled } from './notifications'
 
 /* ------------------------------------------------------------------ documenti (RAG) */
@@ -85,84 +88,15 @@ function DocList({ docs, onDelete, onUpdated }) {
 }
 
 export function KnowledgePage() {
-  const { toast } = useApp()
   const [docs, setDocs] = useState(null)
-  const [q, setQ] = useState('')
-  const [hits, setHits] = useState(null)
-  const [semantic, setSemantic] = useState(null)
-  const [lexical, setLexical] = useState(false)
-  const [searching, setSearching] = useState(false)
   const load = () => api.get('/api/documents').then(setDocs)
   useEffect(() => { load().catch(() => setDocs([])) }, [])
-  useEffect(() => {
-    let active = true
-    let timer
-    async function refresh() {
-      try {
-        const status = await api.get('/api/documents/semantic')
-        if (active) setSemantic(status)
-      } catch {
-        if (active) setSemantic(null)
-      }
-      if (active) timer = setTimeout(refresh, 4000)
-    }
-    refresh()
-    return () => { active = false; clearTimeout(timer) }
-  }, [])
-  const search = async (e) => {
-    e.preventDefault()
-    if (!q.trim() || searching) return
-    setSearching(true)
-    try {
-      const params = new URLSearchParams({ q: q.trim(), mode: lexical ? 'lexical' : 'hybrid' })
-      setHits(await api.get(`/api/documents/search?${params}`))
-    } catch (error) {
-      toast(error.message, 'error')
-    } finally { setSearching(false) }
-  }
-  const statusText = semantic?.available
-    ? semantic.retrying
-      ? 'EmbeddingGemma 2 in attesa di riprovare. La ricerca per parole è disponibile.'
-      : semantic.probing || semantic.indexed + semantic.skipped < semantic.total
-        ? `Indice semantico in aggiornamento · ${semantic.indexed} di ${semantic.total}`
-        : `EmbeddingGemma 2 attivo · ${semantic.clips ? 'testo, immagini, audio e video' : semantic.images ? 'testo e immagini' : 'testo'}${semantic.skipped ? ` · ${semantic.skipped} estratti da verificare` : ''}`
-    : 'Ricerca per parole disponibile. La ricerca per significato richiede EmbeddingGemma 2 e llama.cpp.'
   return (
     <div className="page"><div className="page-inner">
       <div className="page-h1">Conoscenza</div>
       <p className="page-sub">Cerca nei documenti, nelle immagini e nei contenuti multimediali sul PC. Lo strumento “Documenti” consente alla chat di consultare la raccolta rispettando l’ambito del progetto.</p>
       <DocUploader onDone={load} />
-      <div className="section-title"><Search size={15} /> Prova la ricerca</div>
-      <form className="col" onSubmit={search}>
-        <div className="row">
-          <input className="input" type="search" aria-label="Cerca nella raccolta" value={q}
-            placeholder="Cosa vuoi trovare nella raccolta?" onChange={(e) => setQ(e.target.value)} />
-          <button type="submit" className="btn" disabled={searching || !q.trim()}>
-            {searching && <LoaderCircle size={14} className="spin" />} Cerca
-          </button>
-        </div>
-        <label className="row small" style={{ width: 'fit-content' }}>
-          <input type="checkbox" checked={lexical} disabled={searching} onChange={(e) => setLexical(e.target.checked)} />
-          Solo parole
-        </label>
-      </form>
-      {semantic && <div className="tiny muted" style={{ marginTop: 8 }} role="status">{statusText}</div>}
-      {hits && <div className="col" style={{ marginTop: 10 }} aria-busy={searching}>
-        {hits.length === 0 && <div className="small muted">Nessun risultato.</div>}
-        {hits.map((h) => <div key={`${h.doc_id}-${h.ordinal}`} className="card pad small">
-          <div className="row" style={{ marginBottom: 6 }}><strong className="grow">{h.name}</strong>
-            <span className="badge outline">{sourceLocation(h)}</span>
-            {h.similarity && h.score === 0 && <span className="badge outline">Per significato</span>}
-          </div>
-          {h.media_type ? <DocumentMedia source={h} />
-            : <div style={{ whiteSpace: 'pre-wrap', maxHeight: 140, overflow: 'auto' }} className="muted">{h.text}</div>}
-          {h.has_original && !h.media_type?.startsWith('image/') && <a className="btn ghost sm"
-            href={originalDocumentUrl(h.doc_id, { page: h.page, startMs: h.start_ms, endMs: h.end_ms })}
-            target="_blank" rel="noopener noreferrer">
-            {h.page ? `Apri pagina ${h.page}` : h.start_ms == null ? 'Apri originale' : 'Apri al punto'}
-          </a>}
-        </div>)}
-      </div>}
+      <KnowledgeSearch />
       <div className="section-title"><BookOpen size={15} /> Documenti {docs ? `(${docs.length})` : ""}</div>
       <DocList docs={docs} onUpdated={load} onDelete={async (id) => { await api.del(`/api/documents/${id}`); load() }} />
     </div></div>
@@ -436,6 +370,8 @@ export function ToolsPage() {
       <div className="section-title"><ShieldQuestion size={15} /> Modalità Intelligente</div>
       <GuardPanel />
 
+      <BrowserSettings />
+
       <div className="section-title"><Plug size={15} /> Server MCP
         <button className="btn sm" disabled={busy || dirty} onClick={() => setAdding(true)}><Plus size={14} /> Aggiungi server</button>
         <button className="icon-btn sm" title="Riconnetti tutti i server MCP" aria-label="Riconnetti tutti i server MCP"
@@ -515,7 +451,7 @@ export function ToolsPage() {
 
 /* ------------------------------------------------------------------ impostazioni */
 export function SettingsPage() {
-  const { providers, setProviders, toast, theme, setTheme } = useApp()
+  const { providers, setProviders, toast } = useApp()
   const [s, setS] = useState(null)
   const [copied, setCopied] = useState('')
   const [pendingCodex, setPendingCodex] = useState(null)
@@ -536,6 +472,7 @@ export function SettingsPage() {
 
       <EndpointSettings />
       <SearchSettings initial={s.search} onSave={setS} />
+      <OfficeSettings initial={s.office} onSave={setS} />
 
       <div className="section-title"><ProviderIcon id="claude" size={18} /> Abbonamenti cloud tramite CLI ufficiali</div>
       <div className="small muted" style={{ marginBottom: 10 }}>Lumen avvia la CLI ufficiale con il tuo login: nessun token viene letto o copiato. Installa la CLI, fai il login una volta nel terminale, poi sceglila dal selettore dei modelli.</div>
@@ -569,9 +506,16 @@ export function SettingsPage() {
         <Field label="strata" hint="Vuoto = rilevamento automatico.">
           <input className="input mono" defaultValue={s.engines.strata.binary} placeholder="rilevato automaticamente"
             onBlur={(e) => save({ engines: { strata: { binary: e.target.value } } })} /></Field>
+        <Field label="extensa" hint="Vuoto = rilevamento automatico nella cartella extensa-local accanto a Lumen.">
+          <input className="input mono" defaultValue={s.engines.extensa?.binary} placeholder="rilevato automaticamente"
+            onBlur={(e) => save({ engines: { extensa: { binary: e.target.value } } })} /></Field>
+        <Field label="Modelli di Extensa" hint="Cartella con i pesi safetensors (e il drafter DFlash2). Vuoto = models accanto a Extensa.">
+          <input className="input mono" defaultValue={s.engines.extensa?.models_dir} placeholder="rilevata automaticamente"
+            onBlur={(e) => save({ engines: { extensa: { models_dir: e.target.value } } })} /></Field>
         <div className="row" style={{ gap: 14 }}>
           <Field label="Porta llama.cpp"><input className="input" type="number" defaultValue={s.engines.llamacpp.port} onBlur={(e) => save({ engines: { llamacpp: { port: Number(e.target.value) } } })} /></Field>
           <Field label="Porta Strata"><input className="input" type="number" defaultValue={s.engines.strata.port} onBlur={(e) => save({ engines: { strata: { port: Number(e.target.value) } } })} /></Field>
+          <Field label="Porta Extensa"><input className="input" type="number" defaultValue={s.engines.extensa?.port} onBlur={(e) => save({ engines: { extensa: { port: Number(e.target.value) } } })} /></Field>
         </div>
         <Field label="Cartelle dei modelli" hint="Una per riga. Vengono cercati tutti i file .gguf.">
           <textarea className="textarea mono" rows={3} defaultValue={s.model_dirs.join('\n')}
@@ -585,11 +529,41 @@ export function SettingsPage() {
             options={[{ value: '0.6', label: '60%' }, { value: '0.75', label: '75%' }, { value: '0.85', label: '85%' }]} /></Field>
         <Field label="Passaggi massimi con i tool per risposta">
           <input className="input" type="number" style={{ width: 120 }} defaultValue={s.chat.max_tool_rounds} onBlur={(e) => save({ chat: { max_tool_rounds: Number(e.target.value) } })} /></Field>
-        <Field label="Tema"><Seg value={theme} onChange={setTheme} options={[{ value: 'dark', label: 'Scuro' }, { value: 'light', label: 'Chiaro' }]} /></Field>
+        <TitleSetting chat={s.chat} save={save} />
         <NotificationSetting />
       </div>
     </div></div>
   )
+}
+
+/** Titolo automatico delle chat: interruttore e modello per le chat cloud o API. */
+function TitleSetting({ chat, save }) {
+  const { models, endpoints } = useApp()
+  const on = chat.auto_title !== false
+  const value = chat.title_model || ''
+  const local = models.filter(isChatModel).sort((a, b) => (a.size || 0) - (b.size || 0))
+  const smallest = local.find((m) => m.size > 0 && m.size <= 6 * 1024 ** 3)
+  const remote = endpoints.flatMap((e) => e.models.map((m) => ({ value: `api:${e.id}:${m}`, label: `${e.name} · ${m}` })))
+  const known = !value || local.some((m) => m.id === value) || remote.some((r) => r.value === value)
+  return <>
+    <div className="row" style={{ gap: 12 }}>
+      <div className="grow"><div style={{ fontWeight: 500 }}>Titolo automatico delle chat</div>
+        <div className="tiny muted">Con un modello locale lo scrive lui dopo la prima risposta; con cloud o API lo scrive il modello qui sotto, mentre l'altro lavora.</div></div>
+      <Switch on={on} onChange={(v) => save({ chat: { auto_title: v } })} />
+    </div>
+    {on && <Field label="Modello per i titoli (chat cloud e API)"
+      hint="Un modello piccolo gira sulla CPU accanto all'altro, si carica in pochi secondi e si spegne da solo dopo due minuti.">
+      <select className="select" value={value} onChange={(e) => save({ chat: { title_model: e.target.value } })}>
+        <option value="">{smallest ? `Automatico · ${smallest.name} (${fmtBytes(smallest.size)})` : 'Automatico · nessun modello piccolo installato'}</option>
+        {local.length > 0 && <optgroup label="Modelli locali (CPU)">
+          {local.map((m) => <option key={m.id} value={m.id}>{m.name} · {fmtBytes(m.size)}</option>)}
+        </optgroup>}
+        {remote.length > 0 && <optgroup label="Connessioni API">
+          {remote.map((r) => <option key={r.value} value={r.value}>{r.label}</option>)}
+        </optgroup>}
+        {!known && <option value={value}>{value} (non trovato)</option>}
+      </select></Field>}
+  </>
 }
 
 function NotificationSetting() {
@@ -670,13 +644,14 @@ export function ProjectPage({ projectId }) {
         <button className="btn sm" onClick={() => nav(`/memory/${p.id}`)}><MemoryStick size={13} /> Memoria del progetto</button>
         <button className="btn sm" onClick={() => setEdit(true)}><Pencil size={13} /> Modifica</button>
         <button className="icon-btn" title="Elimina progetto" onClick={async () => {
-          if (!confirm(`Eliminare il progetto “${p.name}”? Le chat restano, i documenti del progetto vengono rimossi.`)) return
+          if (!confirm(`Eliminare il progetto “${p.name}”? Le chat restano. Verranno rimossi i documenti e la bozza di una nuova chat del progetto.`)) return
           try { await api.del(`/api/projects/${p.id}`) }
           catch (e) { toast(e.message, 'error'); return }
+          forgetComposerDraft(null, p.id).catch(() => toast('Rimozione della bozza dal browser non riuscita.', 'error'))
           refreshProjects(); refreshChats(); nav('/'); toast('Progetto eliminato')
         }}><Trash2 size={16} /></button>
       </div>
-      <div style={{ margin: '18px 0' }}><Composer onSend={start} projectId={projectId} streaming={false} placeholder={`Nuova chat in ${p.name}…`} /></div>
+      <div style={{ margin: '18px 0' }}><Composer key={projectId} onSend={start} projectId={projectId} streaming={false} placeholder={`Nuova chat in ${p.name}…`} /></div>
       <div className="grid project-page-grid">
         <div>
           <div className="section-title"><MessageSquare size={15} /> Chat ({pchats.length})</div>

@@ -91,7 +91,9 @@ def _references(meta: dict, collect_reference=None) -> list[Reference]:
         if not isinstance(ref, str) or not LOCAL_REF.fullmatch(ref):
             continue
         if item.get("kind") == "memory":
-            title, location = "Ricordo della chat", "Memoria"
+            path = item.get("path")
+            title = _name(path) if isinstance(path, str) and path else "Ricordo della chat"
+            location = "Memoria"
         else:
             title = _name(str(item.get("title") or "Documento"))
             location = "File della chat" if item.get("kind") == "file" else "Documento"

@@ -28,6 +28,8 @@ SIMILARITY_FLOOR = 0.64
 SIMILARITY_MARGIN = 0.075
 IMAGE_EXT = {".png", ".jpg", ".jpeg", ".webp"}
 IMAGE_MIME = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}
+MAX_IMAGE_BYTES = 32 * 1024 * 1024
+MAX_IMAGE_PIXELS = 32_000_000
 QUANTS = ("Q8_0", "BF16", "F16", "UD-Q6_K_XL", "UD-Q5_K_XL", "UD-Q4_K_XL")
 
 
@@ -48,6 +50,7 @@ class Model:
 
 def installed() -> Model | None:
     roots = [DATA_DIR / "models", *(Path(root) for root in load_settings()["model_dirs"])]
+    text_only = None
     for root in dict.fromkeys(roots):
         snapshots = root / "models--unsloth--embeddinggemma-2-GGUF" / "snapshots"
         for folder in (root / "embeddinggemma-2", root, *sorted(snapshots.glob("*"), reverse=True)):
@@ -61,31 +64,50 @@ def installed() -> Model | None:
                     continue
                 projector = next((p for p in (folder / f"mmproj-{q}.gguf" for q in QUANTS[:3]) if p.is_file()), None)
                 revision = f"embeddinggemma-2/v1/{quant}/{stamp.st_size}/{stamp.st_mtime_ns}"
-                return Model(weights, projector, revision)
-    return None
+                model = Model(weights, projector, revision)
+                if projector is not None:
+                    return model
+                if text_only is None:
+                    text_only = model
+                break
+    return text_only
+
+
+def _image_format(image: Image.Image) -> str:
+    mime = IMAGE_MIME.get(image.format)
+    if not mime or image.width * image.height > MAX_IMAGE_PIXELS or image.n_frames != 1:
+        raise ValueError("Carica un’immagine PNG, JPEG o WebP statica da non più di 32 megapixel.")
+    return mime
 
 
 def image_mime(path: Path) -> str:
-    if path.stat().st_size > 32 * 1024 * 1024:
+    if path.stat().st_size > MAX_IMAGE_BYTES:
         raise ValueError("L’immagine supera 32 MiB.")
-    with Image.open(path) as image:
-        mime = IMAGE_MIME.get(image.format)
-        if not mime or image.width * image.height > 32_000_000 or image.n_frames != 1:
-            raise ValueError("Carica un’immagine PNG, JPEG o WebP statica da non più di 32 megapixel.")
-        image.load()
-        return mime
+    try:
+        with Image.open(path) as image:
+            mime = _image_format(image)
+            image.load()
+            return mime
+    except (OSError, Image.DecompressionBombError) as e:
+        raise ValueError("L’immagine non è leggibile.") from e
 
 
 def image_input(file: bytes) -> dict:
-    with Image.open(io.BytesIO(file)) as image:
-        image = ImageOps.exif_transpose(image)
-        image.thumbnail((768, 768))
-        canvas = Image.new("RGB", image.size, "white")
-        rgba = image.convert("RGBA")
-        canvas.paste(rgba, mask=rgba.getchannel("A"))
-        with io.BytesIO() as data:
-            canvas.save(data, format="JPEG", quality=90)
-            url = "data:image/jpeg;base64," + base64.b64encode(data.getvalue()).decode("ascii")
+    if len(file) > MAX_IMAGE_BYTES:
+        raise ValueError("L’immagine supera 32 MiB.")
+    try:
+        with Image.open(io.BytesIO(file)) as original:
+            _image_format(original)
+            image = ImageOps.exif_transpose(original)
+            image.thumbnail((768, 768))
+            canvas = Image.new("RGB", image.size, "white")
+            rgba = image.convert("RGBA")
+            canvas.paste(rgba, mask=rgba.getchannel("A"))
+            with io.BytesIO() as data:
+                canvas.save(data, format="JPEG", quality=90)
+                url = "data:image/jpeg;base64," + base64.b64encode(data.getvalue()).decode("ascii")
+    except (OSError, Image.DecompressionBombError) as e:
+        raise ValueError("L’immagine non è leggibile.") from e
     return {"content": [{"type": "image_url", "image_url": {"url": url}}]}
 
 

@@ -148,7 +148,7 @@ function HuggingFaceHub() {
               <button key={s} className="chip" style={{ height: 26 }} onClick={() => { setQ(s); search(s) }}>{s}</button>)}
           </div>
         </div>
-        <div style={{ maxHeight: '62vh', overflowY: 'auto' }}>
+        <div style={{ maxHeight: 'calc(62vh / var(--ui-zoom, 1))', overflowY: 'auto' }}>
           {busy && <div className="row muted small" style={{ padding: 14 }}><LoaderCircle size={14} className="spin" /> Ricerca…</div>}
           {!busy && results.map((r) => (
             <div key={r.repo} className={`hub-row ${sel === r.repo ? 'sel' : ''}`} onClick={() => open(r.repo)}>

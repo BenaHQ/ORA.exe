@@ -14,13 +14,14 @@ from typing import BinaryIO
 
 import yaml
 
-from . import db, workspace
+from . import db, folder_access, workspace
 from .config import DATA_DIR, HOME, load_settings
 
 SKILLS_DIR = DATA_DIR / "skills"
 CODEX_SKILLS_DIR = Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "skills"
 SLUG = re.compile(r"[^a-z0-9-]+")
 PACKAGE_SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+PROJECT_SKILL_DIRS = (Path(".agents/skills"), Path(".claude/skills"))
 RESERVED_NAME = re.compile(r"(?i)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])")
 MAX_PACKAGE_BYTES = 64 * 1024 * 1024
 MAX_SKILL_BYTES = 128 * 1024 * 1024
@@ -60,22 +61,87 @@ def project_slugs(project: dict | None) -> list[str] | None:
     return value if isinstance(value, list) else db.jloads(value)
 
 
-def list_skills(*, project: dict | None = None, enabled_only: bool = False) -> list[dict]:
+def _project_root(project: dict) -> Path:
+    fallback = DATA_DIR / "workspace" / project.get("id", "")
+    return Path(project.get("folder") or fallback).resolve()
+
+
+def _project_target(project: dict, relative: Path) -> Path:
+    policy = folder_access.for_project(project)
+    if policy and not policy.allows(relative):
+        raise PermissionError("Il file della skill è bloccato dai permessi cartella.")
+    return folder_access.direct_target(_project_root(project), relative)
+
+
+def _project_skill(slug: str, project: dict | None) -> dict | None:
+    if not project or not project.get("local_skills") or not PACKAGE_SLUG.fullmatch(slug):
+        return None
+    for base in PROJECT_SKILL_DIRS:
+        relative = base / slug / "SKILL.md"
+        try:
+            path = _project_target(project, relative)
+            info = path.stat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_MANIFEST_BYTES:
+                continue
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            with os.fdopen(os.open(path, flags), "rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(opened, info):
+                    continue
+                data = stream.read(MAX_MANIFEST_BYTES + 1)
+                latest = _project_target(project, relative).stat()
+                if (not os.path.samestat(opened, latest) or opened.st_size != latest.st_size
+                        or opened.st_mtime_ns != latest.st_mtime_ns or opened.st_ctime_ns != latest.st_ctime_ns):
+                    continue
+            if len(data) <= MAX_MANIFEST_BYTES:
+                raw = data.decode("utf-8-sig")
+                if raw.strip() and "\x00" not in raw:
+                    return {**_manifest(slug, raw), "source": "project", "path": relative.as_posix()}
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
+def _project_slugs(project: dict | None) -> set[str]:
+    if not project or not project.get("local_skills"):
+        return set()
+    root = _project_root(project)
+    slugs = set()
+    for base in PROJECT_SKILL_DIRS:
+        try:
+            folder = folder_access.direct_target(root, base)
+            slugs.update(path.name for path in folder.iterdir() if PACKAGE_SLUG.fullmatch(path.name))
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return slugs
+
+
+def list_skills(*, project: dict | None = None, enabled_only: bool = False, automatic_only: bool = False) -> list[dict]:
     disabled = set(load_settings().get("skills_disabled", []))
     allowed = project_slugs(project)
     out = []
-    for f in sorted(SKILLS_DIR.glob("*/SKILL.md")):
-        slug = f.parent.name
-        enabled = slug not in disabled and (allowed is None or slug in allowed)
-        if enabled_only and not enabled:
+    installed = {f.parent.name: f for f in SKILLS_DIR.glob("*/SKILL.md")}
+    local = _project_slugs(project)
+    for slug in sorted(installed.keys() | local):
+        selected = allowed is None or slug in allowed
+        if enabled_only and not selected:
             continue
-        s = get_skill(slug)
+        s = (_project_skill(slug, project) if slug in local else None) or get_skill(slug)
         if s is None:
             continue
+        enabled = selected and (s["source"] == "project" or slug not in disabled)
+        if (enabled_only and not enabled) or (automatic_only and not s["model_invocable"]):
+            continue
+        if s["source"] == "project":
+            path, files = s["path"], []
+        else:
+            f = installed[slug]
+            path = str(f)
+            files = [p.name for p in f.parent.iterdir() if p != f and not p.is_symlink() and not p.is_junction()]
         out.append({
             "slug": slug, "name": s["name"], "description": s["description"],
-            "enabled": enabled, "path": str(f), "size": len(s["body"]),
-            "files": [p.name for p in f.parent.iterdir() if p != f and not p.is_symlink() and not p.is_junction()],
+            "enabled": enabled, "path": path, "size": len(s["body"]), "files": files, "source": s["source"],
+            "model_invocable": s["model_invocable"], "user_invocable": s["user_invocable"],
         })
     return out
 
@@ -86,19 +152,47 @@ def get_skill(slug: str, root: Path | None = None) -> dict | None:
         raw = f.read_text("utf-8-sig", errors="replace")
     except (OSError, RuntimeError, ValueError):
         return None
+    return _manifest(slug, raw)
+
+
+def _flag(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in {"true", "yes", "on", "1"}:
+        return True
+    if text in {"false", "no", "off", "0"}:
+        return False
+    return default
+
+
+def _manifest(slug: str, raw: str) -> dict:
     meta, body = _parse(raw)
     name = meta.get("name")
     description = meta.get("description")
     return {"slug": slug, "name": str(name or slug) if isinstance(name, (str, int, float, bool)) else slug,
             "description": str(description or "") if isinstance(description, (str, int, float, bool)) else "",
-            "body": body, "raw": raw}
+            "body": body, "raw": raw, "source": "catalog",
+            "model_invocable": not _flag(meta.get("disable-model-invocation"), False),
+            "user_invocable": _flag(meta.get("user-invocable"), True)}
 
 
 def get_enabled(slug: str, project: dict | None) -> dict | None:
     allowed = project_slugs(project)
-    if (allowed is not None and slug not in allowed) or slug in load_settings().get("skills_disabled", []):
+    if allowed is not None and slug not in allowed:
+        return None
+    if local := _project_skill(slug, project):
+        return local
+    if slug in load_settings().get("skills_disabled", []):
         return None
     return get_skill(slug)
+
+
+def for_model(slug: str, project: dict | None, invoked: str | None) -> dict:
+    skill = get_enabled(slug, project)
+    if not skill or (not skill["model_invocable"] and slug != invoked):
+        raise LookupError("Skill non disponibile in questa chat.")
+    return skill
 
 
 def resources(slug: str) -> list[str]:
@@ -106,17 +200,45 @@ def resources(slug: str) -> list[str]:
     return [p.relative_to(folder).as_posix() for p in workspace.walk(folder) if p != folder / "SKILL.md"]
 
 
-def render(s: dict, *, resource_tool: bool = True, cli_files: bool = False) -> str:
+def render(s: dict, *, project: dict | None = None, resource_tool: bool = True, cli_files: bool = False) -> str:
     result = f"# Skill: {s['name']}\n\n{s['body']}"
     if resource_tool or cli_files:
-        names = resources(s["slug"])
+        if s["source"] == "project" and project is not None:
+            base = Path(s["path"]).parent
+            folder = _project_target(project, base / "SKILL.md").parent
+            policy = folder_access.for_project(project)
+            names = []
+            for path in workspace.walk(folder, accept=lambda name: name != "SKILL.md"
+                                       and (policy is None or policy.allows(base / name))):
+                name = path.relative_to(folder).as_posix()
+                try:
+                    project_resource(s, name, project)
+                except (OSError, RuntimeError, ValueError):
+                    continue
+                names.append(name)
+                if len(names) == 60:
+                    break
+        else:
+            folder, names = _folder(SKILLS_DIR, s["slug"]), resources(s["slug"])
         if names:
             if cli_files:
-                hint = f"Leggi le risorse con i tuoi strumenti dalla cartella `{_folder(SKILLS_DIR, s['slug'])}`."
+                hint = f"Leggi le risorse con i tuoi strumenti dalla cartella `{folder}`."
             else:
                 hint = f"Usa `read_skill_file` con `name={s['slug']}` e il percorso relativo."
             result += f"\n\nRisorse incluse. {hint}\n" + "\n".join(f"- {path}" for path in names[:60])
     return result
+
+
+def project_resource(skill: dict, path: str, project: dict | None) -> Path:
+    if skill["source"] != "project":
+        return resource_path(skill["slug"], path)
+    if not project:
+        raise LookupError("Skill non disponibile in questa chat.")
+    relative = Path(skill["path"]).parent / folder_access.relative_path(path)
+    file = _project_target(project, relative)
+    if not file.is_file():
+        raise FileNotFoundError("Risorsa della skill non trovata.")
+    return file
 
 
 def resource_path(slug: str, path: str) -> Path:
@@ -346,7 +468,7 @@ def export_package(slug: str) -> tuple[BinaryIO, int]:
 
 
 def index_prompt(project: dict | None = None) -> str:
-    enabled = list_skills(project=project, enabled_only=True)
+    enabled = list_skills(project=project, enabled_only=True, automatic_only=True)
     if not enabled:
         return ""
     lines = "\n".join(f"- {s['slug']}: {s['description'][:320]}" for s in enabled[:80])

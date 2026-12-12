@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 import httpx
 
 from . import strata
-from .config import CREATE_NO_WINDOW, DATA_DIR, find_llama_server, find_strata, save_settings
+from .config import CREATE_NO_WINDOW, LLAMA_DIR, WINDOWS_POWERSHELL, find_llama_server, find_strata, save_settings
 from .engines import EngineBusy, engine_env, manager
 
 LLAMA_RELEASES = "https://api.github.com/repos/ggml-org/llama.cpp/releases"
@@ -63,23 +63,62 @@ def _llama_version(binary: str) -> int:
     return int(m[1])
 
 
-def _llama_offer() -> list[dict]:
-    binary = find_llama_server()
-    if not binary:
-        return []
-    current = _llama_version(binary)
-    sibling = Path(binary).parent
-    backend = "cpu"
-    if (sibling / "ggml-vulkan.dll").exists() and not (sibling / "ggml-cuda.dll").exists():
-        backend = "vulkan"
-    elif (sibling / "ggml-hip.dll").exists():
-        raise ValueError("Il download automatico di llama.cpp per questo backend AMD non è disponibile.")
-    elif (sibling / "ggml-cuda.dll").exists():
+def _nvidia_driver() -> int | None:
+    """Versione principale del driver NVIDIA, o None se non c'è una GPU NVIDIA utilizzabile."""
+    try:
         output = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
             text=True, timeout=10, creationflags=CREATE_NO_WINDOW,
         )
-        backend = "cuda13" if int(output.split(".")[0]) >= 595 else "cuda12"
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.match(r"\s*(\d+)", output)
+    return int(m[1]) if m else None
+
+
+def _vulkan_gpu() -> bool:
+    """GPU AMD o Intel Arc: la build Vulkan di llama.cpp le usa (le integrate di base vanno meglio su CPU)."""
+    try:
+        output = subprocess.check_output(
+            [str(WINDOWS_POWERSHELL), "-NoProfile", "-Command",
+             "(Get-CimInstance Win32_VideoController).Name"],
+            text=True, timeout=20, creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(re.search(r"\b(AMD|Radeon|Arc)\b", output, re.I))
+
+
+def _cuda_backend(driver: int) -> str:
+    return "cuda13" if driver >= 595 else "cuda12"
+
+
+def _hardware_backend() -> str:
+    """Build da scaricare quando Lumen installa llama.cpp per la prima volta su questo PC."""
+    driver = _nvidia_driver()
+    if driver:
+        return _cuda_backend(driver)
+    return "vulkan" if _vulkan_gpu() else "cpu"
+
+
+def _llama_offer() -> list[dict]:
+    """Aggiornamento della build in uso oppure, se manca, prima installazione scelta in base all'hardware."""
+    binary = find_llama_server()
+    current = _llama_version(binary) if binary else 0
+    if binary:
+        sibling = Path(binary).parent
+        backend = "cpu"
+        if (sibling / "ggml-vulkan.dll").exists() and not (sibling / "ggml-cuda.dll").exists():
+            backend = "vulkan"
+        elif (sibling / "ggml-hip.dll").exists():
+            raise ValueError("Il download automatico di llama.cpp per questo backend AMD non è disponibile.")
+        elif (sibling / "ggml-cuda.dll").exists():
+            driver = _nvidia_driver()
+            if driver is None:
+                raise ValueError("Driver NVIDIA non trovato: impossibile scegliere la build CUDA di llama.cpp.")
+            backend = _cuda_backend(driver)
+    else:
+        backend = _hardware_backend()
     r = httpx.get(LLAMA_RELEASES, params={"per_page": 12}, timeout=15)
     r.raise_for_status()
     for release in r.json():
@@ -108,7 +147,7 @@ def _llama_offer() -> list[dict]:
                 continue
         if all(a["browser_download_url"] == f"{LLAMA_ASSETS}{tag}/{a['name']}"
                and re.fullmatch(r"sha256:[0-9a-f]{64}", a.get("digest") or "") for a in selected):
-            return [_offer("llamacpp", "llama.cpp", tag, f"b{current}", sum(a["size"] for a in selected),
+            return [_offer("llamacpp", "llama.cpp", tag, f"b{current}" if current else "", sum(a["size"] for a in selected),
                            assets=selected, binary=binary, description=f"Motore GGUF per Windows · {toolkit if backend.startswith('cuda') else backend.upper()}",
                            **_release_info(release, "ggml-org/llama.cpp"))]
     return []
@@ -155,7 +194,7 @@ def shape_offer(family: str, variant: str) -> dict | None:
 
 
 def _install_llama(offer: dict, progress) -> None:
-    parent = DATA_DIR / "engines" / "llamacpp"
+    parent = LLAMA_DIR
     parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=parent, prefix="download-") as temp:
         root = Path(temp)
@@ -192,7 +231,7 @@ def _install_llama(offer: dict, progress) -> None:
         build = int(offer["version"][1:])
         if len(binaries) != 1 or _llama_version(str(binaries[0])) != build:
             raise ValueError("La nuova build di llama.cpp non ha superato la verifica di avvio.")
-        if find_llama_server() != offer["binary"] or _llama_version(offer["binary"]) >= build:
+        if find_llama_server() != offer["binary"] or (offer["binary"] and _llama_version(offer["binary"]) >= build):
             raise ValueError("Il binario di llama.cpp è cambiato durante il download.")
         relative = binaries[0].relative_to(package)
         target = parent / offer["version"]
@@ -242,6 +281,19 @@ class Updates:
                 self.checked = time.monotonic()
             return {"offers": [public_offer(offer) for offer in self.offers.values()],
                     "errors": self.errors.copy(), "jobs": self.jobs.copy()}
+
+    async def auto_install_llama(self) -> None:
+        """Su un PC senza llama.cpp Lumen scarica da sé la build adatta all'hardware (gli altri engine no:
+        quelli li installa l'utente). Senza rete o con un errore resta l'offerta, da riprovare a mano."""
+        if await asyncio.to_thread(find_llama_server):
+            return
+        await self.status(refresh=True)
+        offer = self.offers.get("llamacpp")
+        if offer and not offer.get("current"):
+            try:
+                await self.start("llamacpp", offer["version"])
+            except (EngineBusy, ValueError):
+                pass
 
     async def start(self, component: str, version: str, family: str = "", variant: str = "") -> dict:
         jobs = await self.start_batch([{"component": component, "version": version, "family": family, "variant": variant}])

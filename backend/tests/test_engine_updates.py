@@ -1,13 +1,51 @@
 import asyncio
+import json
 import subprocess
 import threading
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from lumen import engine_updates, engines, strata
+from lumen import engine_updates, engines, main, strata
 
 
 class StrataPreflightTests(unittest.IsolatedAsyncioTestCase):
+    def test_strata_vram_reserve_preserves_old_profiles_and_sends_explicit_zero(self):
+        for saved, effective, flag in (({"vram_reserve_mib": 0}, None, None),
+                                       ({"vram_reserve_mib": 512}, 512, "vram-reserve-mib=512"),
+                                       ({"reserve_vram_mib": 0}, 0, "vram-reserve-mib=0")):
+            with self.subTest(saved=saved), patch.object(engines.db, "row", return_value={"params": json.dumps(saved)}):
+                profile = engines.profile("test", "strata")
+                self.assertEqual(profile["reserve_vram_mib"], effective)
+                self.assertNotIn("vram_reserve_mib", profile)
+                direct = [item for item in engines.build_args("strata", saved) if item.startswith("vram-reserve-mib=")]
+                self.assertEqual(direct, [flag] if flag else [])
+                self.assertEqual(engines.build_args("strata", saved), engines.build_args("strata", profile))
+
+    async def test_tuning_plan_uses_unsaved_profile_without_loading_model(self):
+        model = {"id": "test", "name": "Qwen4 locale", "strata_catalog": True, "family": "qwen4-35b-a3b", "variant": "UD-IQ3_XXS"}
+        result = {"settings": {"context": 131072, "mtp": "on", "vision": "cpu", "api_key": "private"},
+                  "model": {"title": "Qwen4"}, "flags": "strata launch --set vram-reserve-mib=0",
+                  "download": {"engine_usable": True, "gb": 0.9, "parts": [{"label": "Lettore", "kind": "mmproj", "gb": 0.9}]},
+                  "warnings": ["Nota del piano."], "drafting": "Drafting: MTP sidecar (on; --mtp off turns it off)"}
+        params = {"context": "128k", "mtp": "on", "reserve_vram_mib": 0}
+        with (patch.object(engines, "find_strata", return_value="strata"),
+              patch.object(engines, "get_model", return_value=model),
+              patch.object(strata, "plan", return_value=result) as preflight,
+              patch.object(engines.manager, "load", new_callable=AsyncMock) as load):
+            view = await main.strata_tuning_plan(main.StrataTuningRequest(model_id="test", params=params))
+        self.assertIn("vram-reserve-mib=0", preflight.call_args.args[1])
+        self.assertIn("128k", preflight.call_args.args[1])
+        self.assertEqual(view["context"], 131072)
+        self.assertEqual(view["model"], "Qwen4 locale")
+        self.assertEqual(view["reserve_vram_mib"], 0)
+        self.assertEqual(view["files"], result["download"]["parts"])
+        self.assertEqual(view["warnings"], result["warnings"])
+        self.assertNotIn("private", str(view))
+        self.assertEqual(view["drafting_note"], result["drafting"])
+        result["settings"]["mtp"] = "off"
+        self.assertIsNone(strata.tuning_plan(result)["drafting_note"])
+        load.assert_not_awaited()
+
     async def test_chat_can_reload_installed_catalog_variant_by_its_id(self):
         manager = engines.EngineManager()
         row = {"id": "qwen4-ud-iq4_xs", "family_title": "Qwen4", "family": "qwen4-35b-a3b", "variant": "UD-IQ4_XS"}

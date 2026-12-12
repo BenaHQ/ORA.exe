@@ -1,205 +1,123 @@
-"""Ricordi globali o di progetto, con recupero lessicale e semantico."""
+"""Blocco «memoria» del prompt: regole, file sempre presenti, indice dei file e blocchi pertinenti alla richiesta.
+
+La memoria vera e propria sono i file Markdown di memory_files; qui si decide cosa ne vede il modello.
+"""
 from __future__ import annotations
 
 import hashlib
 import json
 import re
-import sqlite3
 from contextlib import closing
 
-from . import db, embeddings
+from . import db, memory_files
 from .evidence import Evidence
-from .semantic_index import wake
 
-
-VISIBLE = "(m.project_id IS NULL OR m.project_id = '' OR m.project_id = ?)"
-LIMIT = 4000
-STRONG_MATCH = 0.72
-STOP_WORDS = set((
-    "che per con non del dei dal una uno gli nel nella nei nelle alla delle come cosa quando dove perché "
-    "sono siamo questo questa queste questi quale quali the and for with from are was were can you your this "
-    "that have has into what when where how why tell about please help make fare devo posso voglio"
-).split())
+CORE_BUDGET = 6000
+INDEX_BUDGET = 5000
+RECALL_BUDGET = 3000
+RECALL_LIMIT = 3
 
 
 def enabled(opts: dict) -> bool:
     return opts.get("use_memory", True) is not False and "memory" in (opts.get("tools", ["memory"]) or [])
 
 
-def clean(content: str) -> str:
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("Il ricordo deve contenere del testo.")
-    content = content.strip()
-    if len(content) > LIMIT:
-        raise ValueError(f"Un ricordo può contenere al massimo {LIMIT} caratteri.")
-    return content
+WRITING = ("Prima di modificare la memoria chiama memory_guide e segui quelle regole: scrivi sempre in inglese, "
+           "un fatto per riga, nel file giusto; prima di creare un file controlla nell'indice se l'argomento esiste già.")
+
+PRIVATE = ("### File privato (solo modelli locali)\n"
+           "Esiste anche un file privato con dati riservati dell'utente (credenziali, dati personali). Lo vedono solo i modelli "
+           "locali come te: leggilo con private_read quando la richiesta ne ha bisogno (es. accedere a un sito in un'attività "
+           "pianificata). Usa quei dati solo per la richiesta in corso e non ripeterli nella risposta se non serve. "
+           "Non copiarli mai nei file normali della memoria, che leggono anche i modelli cloud. "
+           "Per salvarci qualcosa usa private_append o private_replace solo se l'utente lo chiede: approva ogni modifica. "
+           "Mai numeri di carte di pagamento, CVV o PIN.")
 
 
-def add(content: str, project_id: str | None, *, source: str = "user",
-        chat_id: str | None = None, pinned: bool = False) -> dict:
-    content = clean(content)
-    if source == "assistant":
-        prior = db.row("SELECT * FROM memories WHERE project_id IS ? AND content=? COLLATE NOCASE",
-                       (project_id, content))
-        if prior:
-            return prior
-    mid = db.new_id()
-    db.execute("INSERT INTO memories(id, content, project_id, source, created, pinned, chat_id) VALUES (?,?,?,?,?,?,?)",
-               (mid, content, project_id, source, db.now(), int(pinned), chat_id))
-    wake.set()
-    return db.row("SELECT * FROM memories WHERE id=?", (mid,)) or {}
+def rules(reading: str | None, *, private: bool = False) -> str:
+    """reading: 'tools' (strumenti di Lumen), 'mcp' (server lumen-memoria delle CLI) o None (nessuno strumento)."""
+    text = ("## Memoria dell'utente\n"
+            "La memoria di Lumen è una raccolta di file Markdown, uno per argomento, condivisa da tutti i modelli. "
+            "È l'unica memoria da usare: non leggere né aggiornare memorie personali tue o della tua app.")
+    if reading:
+        via = " (server MCP «lumen-memoria»)" if reading == "mcp" else ""
+        text += (f" Qui sotto trovi i file sempre attivi e l'indice degli altri: apri con memory_read{via} i file che "
+                 "servono alla richiesta (anche quelli di altri progetti, se utili) e usa memory_search per cercare un dettaglio. "
+                 "Modifica la memoria (memory_write, memory_append, memory_replace, memory_delete) solo quando l'utente "
+                 "te lo chiede esplicitamente. " + WRITING)
+        if not private:
+            text += (" Non salvare password, credenziali o dati riservati nella memoria: se l'utente te lo chiede, "
+                     "spiegagli che vanno nel file privato, che si gestisce con un modello locale.")
+    if private:
+        text += "\n\n" + PRIVATE
+    return text
 
 
-def index_batch(model: embeddings.Model) -> bool:
+def _project(project_id: str | None) -> dict | None:
+    if not project_id:
+        return None
     with closing(db.connect()) as c:
-        pending = c.execute(
-            "SELECT m.id, m.content FROM memories m LEFT JOIN memory_vectors v ON v.memory_id=m.id AND v.revision=? "
-            "WHERE v.memory_id IS NULL ORDER BY m.pinned DESC, m.created DESC, m.id LIMIT 8",
-            (model.revision,),
-        ).fetchall()
-    if not pending:
-        return False
-    vectors = embeddings.encoder.encode(model, [embeddings.text_input(m["content"]) for m in pending])
-    with closing(db.connect()) as c, c:
-        c.executemany(
-            "INSERT OR REPLACE INTO memory_vectors(memory_id, revision, vector) "
-            "SELECT id, ?, ? FROM memories WHERE id=? AND content=?",
-            [(model.revision, encoded, m["id"], m["content"]) for m, encoded in zip(pending, vectors, strict=True)],
-        )
-    return True
+        row = c.execute("SELECT * FROM projects WHERE id=?", (project_id,)).fetchone()
+    return dict(row) if row else None
 
 
-def _lexical(c: sqlite3.Connection, query: str, scope: str, args: tuple, limit: int) -> list[dict]:
-    tokens = dict.fromkeys(w for w in re.findall(r"[^\W_]{2,}", query[:4000].lower()) if w not in STOP_WORDS)
-    match = " OR ".join(f'"{w}"' for w in list(tokens)[:24])
-    if not match:
-        return []
-    return [dict(row) for row in c.execute(
-        "SELECT m.* FROM memory_fts JOIN memories AS m ON m.rowid=memory_fts.rowid "
-        f"WHERE memory_fts MATCH ? AND {scope} "
-        "ORDER BY bm25(memory_fts), m.pinned DESC, m.created DESC, m.id LIMIT ?",
-        (match, *args, limit),
-    )]
-
-
-def _semantic(c: sqlite3.Connection, query: str, scope: str, args: tuple, limit: int) -> list[tuple[dict, float]]:
-    model = embeddings.installed()
-    if model is None:
-        return []
-    sql = ("FROM memory_vectors v JOIN memories m ON m.id=v.memory_id "
-           f"WHERE v.revision=? AND {scope}")
-    params = (model.revision, *args)
-    if not c.execute(f"SELECT 1 {sql} LIMIT 1", params).fetchone():
-        return []
-    try:
-        [query_vector] = embeddings.encoder.encode(model, [embeddings.text_input(query, query=True)])
-    except embeddings.Unavailable:
-        return []
-    c.execute("BEGIN")
-    try:
-        ranked = embeddings.rank(query_vector, ((r["id"], r["vector"]) for r in c.execute(f"SELECT m.id, v.vector {sql}", params)), limit)
-        if not ranked:
-            return []
-        if ranked[0][1] < STRONG_MATCH:
-            ranked = ranked[:1]
-        rows = {r["id"]: dict(r) for r in c.execute(
-            "SELECT m.* FROM memories m WHERE m.id IN (SELECT value FROM json_each(?)) " + f"AND {scope}",
-            (json.dumps([mid for mid, _ in ranked]), *args),
-        )}
-        return [(rows[mid], score) for mid, score in ranked if mid in rows]
-    finally:
-        c.rollback()
-
-
-def search(query: str, project_id: str | None, *, limit: int = 8, archive_scope: str | None = None) -> list[dict]:
-    if not query.strip() or limit <= 0:
-        return []
-    if archive_scope == "*":
-        scope, args = "1", ()
-    elif archive_scope is not None:
-        scope, args = "COALESCE(m.project_id, '')=?", (archive_scope,)
-    else:
-        scope, args = VISIBLE, (project_id,)
-    with closing(db.connect()) as c:
-        semantic = _semantic(c, query, scope, args, limit) if any(ch.isalnum() for ch in query) else []
-        lexical = _lexical(c, query, scope, args, limit)
-    if not semantic:
-        return lexical
-    entries = {item["id"]: item for item in lexical}
-    rank = {item["id"]: 1 / (12 + i) for i, item in enumerate(lexical, start=1)}
-    for i, (item, score) in enumerate(semantic, start=1):
-        mid = item["id"]
-        entries[mid] = item if mid in entries else {**item, "semantic": True}
-        rank[mid] = rank.get(mid, 0) + (1.10 if score >= STRONG_MATCH else 0.95) / (12 + i)
-    return [entries[mid] for mid in sorted(entries, key=rank.__getitem__, reverse=True)[:limit]]
-
-
-def _base(project_id: str | None) -> tuple[list[dict], list[dict]]:
-    with closing(db.connect()) as c:
-        pinned = [dict(row) for row in c.execute(
-            f"SELECT m.* FROM memories AS m WHERE m.pinned=1 AND {VISIBLE} "
-            "ORDER BY (m.project_id IS ?) DESC, m.created DESC, m.id LIMIT 12", (project_id, project_id),
-        )]
-        recent = [dict(row) for row in c.execute(
-            f"SELECT m.* FROM memories AS m WHERE {VISIBLE} "
-            "ORDER BY (m.project_id IS ?) DESC, m.created DESC, m.id LIMIT 4", (project_id, project_id),
-        )]
-    return pinned, recent
-
-
-def source(item: dict, chars: int) -> dict:
-    digest = hashlib.sha256(item["content"].encode()).hexdigest()
-    ref = hashlib.sha256(f"{item['id']}:{digest}:{chars}".encode()).hexdigest()[:32]
-    return {"kind": "memory", "ref": f"#memory-{ref}", "memory_id": item["id"], "digest": digest, "chars": chars}
-
-
-def _render(items: list[dict]) -> Evidence:
-    entries = {}
-    for item in items:
-        entries.setdefault(item["id"], item)
-    budget = 6000
-    lines = []
-    sources = []
-    for item in entries.values():
-        if budget < 50:
-            break
-        text = item["content"][:min(1200, budget)].strip()
-        sources.append(source(item, len(text)))
-        if len(text) < len(item["content"]):
-            text += "…"
-        lines.append("- " + text)
-        budget -= len(lines[-1]) + 1
-    if not lines:
+def _recall(query: str, folder: str, budget: int, skip: set[str]) -> Evidence:
+    if budget < 200 or not query.strip():
         return Evidence("", [])
-    return Evidence("## Ricordi rilevanti\n" + "\n".join(lines), sources)
+    hits = [h for h in memory_files.search(query, {"", folder}, limit=8) if h["path"] not in skip][:RECALL_LIMIT]
+    blocks, sources = [], []
+    for h in hits:
+        if budget < 150:
+            break
+        text = h["content"][:min(1200, budget)].strip()
+        blocks.append(f"[{h['path']}] {text}")
+        sources.append(memory_files.chunk_source({**h, "content": text}))
+        budget -= len(blocks[-1]) + 2
+    if not blocks:
+        return Evidence("", [])
+    return Evidence("### Estratti pertinenti alla richiesta\n" + "\n\n".join(blocks), sources)
 
 
-def prompt(query: str, project_id: str | None) -> Evidence:
-    matches = search(query, project_id)
-    pinned, recent = _base(project_id)
-    return _render([*pinned, *matches, *recent])
+def _stable(project: dict | None, reading: str | None, scale: float, private: bool = False) -> Evidence:
+    memory_files.sync()
+    core, sources = memory_files.core_text(int(CORE_BUDGET * scale))
+    index = memory_files.index_text(memory_files.project_folder(project), int(INDEX_BUDGET * scale))
+    if not core and not index and not private:
+        return Evidence("", [])
+    parts = [rules(reading, private=private)]
+    if core:
+        parts.append("### File sempre attivi\n" + core)
+    if index:
+        parts.append("### Indice della memoria\n" + index)
+    return Evidence("\n\n".join(parts), sources)
+
+
+def prompt(query: str, project_id: str | None, *, reading: str | None = "tools", scale: float = 1.0,
+           private: bool = False) -> Evidence:
+    """Tutto il blocco memoria per un turno di un modello locale o API. `private`: il modello vede il file privato."""
+    project = _project(project_id)
+    stable = _stable(project, reading, scale, private)
+    if not stable.text:
+        return stable
+    recall = _recall(query, memory_files.project_folder(project), int(RECALL_BUDGET * scale), set())
+    text = stable.text + ("\n\n" + recall.text if recall.text else "")
+    return Evidence(text, [*stable.sources, *recall.sources])
 
 
 def cli_context(query: str, project_id: str | None) -> tuple[Evidence, Evidence, str]:
-    matches = search(query, project_id)
-    pinned, recent = _base(project_id)
-    base = pinned + recent
-    known = {item["id"] for item in base}
-    with closing(db.connect()) as c:
-        entries = [tuple(row) for row in c.execute(
-            f"SELECT id, content, pinned, project_id FROM memories m WHERE {VISIBLE} ORDER BY id", (project_id,),
-        )]
-    signature = hashlib.sha256(json.dumps(entries, ensure_ascii=False).encode()).hexdigest()
-    return _render(base), _render([item for item in matches if item["id"] not in known]), signature
+    """(parte stabile per il contesto della sessione, estratti del turno, firma della parte stabile)."""
+    project = _project(project_id)
+    stable = _stable(project, "mcp", 1.0)
+    recall = _recall(query, memory_files.project_folder(project), RECALL_BUDGET, set()) if stable.text else Evidence("", [])
+    return stable, recall, hashlib.sha256(stable.text.encode()).hexdigest()
 
 
 def chat_sources(chat_id: str) -> dict[str, dict]:
+    """Stato attuale dei ricordi citati nella chat: disponibili (con estratto), modificati o non più presenti."""
     with closing(db.connect()) as c:
-        c.execute("BEGIN")
-        chat = c.execute("SELECT project_id FROM chats WHERE id=?", (chat_id,)).fetchone()
-        if chat is None:
+        if c.execute("SELECT 1 FROM chats WHERE id=?", (chat_id,)).fetchone() is None:
             raise LookupError("Chat non trovata.")
-        refs = {}
+        refs: dict[str, dict] = {}
         for row in c.execute(
             "SELECT meta FROM messages WHERE chat_id=? AND active=1 AND role IN ('assistant','tool') "
             "AND instr(meta, '#memory-')>0", (chat_id,),
@@ -210,30 +128,29 @@ def chat_sources(chat_id: str) -> dict[str, dict]:
             for ref in meta["sources"]:
                 if (isinstance(ref, dict) and ref.get("kind") == "memory"
                         and isinstance(ref.get("ref"), str) and re.fullmatch(r"#memory-[0-9a-f]{32}", ref["ref"])
-                        and isinstance(ref.get("memory_id"), str)):
+                        and isinstance(ref.get("path"), str)):
                     refs.setdefault(ref["ref"], ref)
-        if not refs:
-            return {}
-        visible = {row["id"]: dict(row) for row in c.execute(
-            "SELECT m.*, p.name AS project_name FROM memories m LEFT JOIN projects p ON p.id=m.project_id "
-            f"WHERE m.id IN (SELECT value FROM json_each(?)) AND {VISIBLE}",
-            (json.dumps(list({ref["memory_id"] for ref in refs.values()})), chat["project_id"]),
-        )}
+        chunk_ids = [ref["chunk"] for ref in refs.values() if isinstance(ref.get("chunk"), str)]
+        current = {r["id"]: dict(r) for r in c.execute(
+            "SELECT id, content FROM memory_chunks WHERE id IN (SELECT value FROM json_each(?))",
+            (json.dumps(chunk_ids),))} if chunk_ids else {}
     details = {}
     for key, ref in refs.items():
-        item = visible.get(ref["memory_id"])
-        if item is None:
-            details[key] = {"status": "unavailable"}
+        try:
+            item = memory_files.read(ref["path"])
+        except (LookupError, ValueError):
+            details[key] = {"status": "unavailable", "path": ref["path"]}
             continue
-        detail = {"id": item["id"], "project_id": item["project_id"], "project_name": item["project_name"]}
-        chars = ref.get("chars", 0)
-        current = source(item, 0)
-        if current["digest"] != ref.get("digest"):
+        detail = {"path": item["path"], "name": item["name"], "folder": item["folder"]}
+        chars = max(0, ref["chars"]) if type(ref.get("chars")) is int else 0
+        if isinstance(ref.get("chunk"), str):
+            whole = (current.get(ref["chunk"]) or {}).get("content")
+        else:
+            whole = item["body"].strip()
+        text = whole[:chars] if whole is not None else None
+        if text is None or hashlib.sha256(text.encode()).hexdigest() != ref.get("digest"):
             details[key] = {**detail, "status": "updated"}
             continue
-        length = min(1200, max(0, chars)) if type(chars) is int else 0
-        snippet = item["content"][:length].rstrip()
-        if length < len(item["content"]):
-            snippet += "…"
-        details[key] = {**detail, "status": "available", "snippet": snippet}
+        snippet = text[:1200].rstrip()
+        details[key] = {**detail, "status": "available", "snippet": snippet + ("…" if len(snippet) < len(whole.strip()) else "")}
     return details

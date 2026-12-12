@@ -13,6 +13,8 @@ WINDOWS_POWERSHELL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = Path(os.environ.get("LUMEN_DATA", ROOT / "data")).resolve()
+# Interfaccia compilata: nel repo frontend/dist, nell'app installata la passa la shell desktop.
+STATIC_DIR = Path(os.environ.get("LUMEN_STATIC", ROOT / "frontend" / "dist")).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 for sub in ("models", "skills", "workspace", "uploads", "browser", "logs"):
     (DATA_DIR / sub).mkdir(exist_ok=True)
@@ -20,25 +22,53 @@ for sub in ("models", "skills", "workspace", "uploads", "browser", "logs"):
 SETTINGS_PATH = DATA_DIR / "settings.json"
 HOME = Path.home()
 
+
+def hf_hub_cache() -> Path:
+    """Cache dei modelli Hugging Face come la usano huggingface_hub e le altre app (HF_HUB_CACHE, HF_HOME)."""
+    if os.environ.get("HF_HUB_CACHE"):
+        return Path(os.environ["HF_HUB_CACHE"]).expanduser()
+    if os.environ.get("HF_HOME"):
+        return Path(os.environ["HF_HOME"]).expanduser() / "hub"
+    return HOME / ".cache" / "huggingface" / "hub"
+
+
 DEFAULT_SETTINGS: dict[str, Any] = {
     "app_port": 8890,
     "model_dirs": [
-        str(HOME / ".cache" / "huggingface" / "hub"),
+        str(hf_hub_cache()),
         str(DATA_DIR / "models"),
     ],
     "engines": {
         "llamacpp": {"binary": "", "port": 8091},
         "strata": {"binary": "", "port": 8092},
+        "extensa": {"binary": "", "models_dir": "", "port": 8093},
     },
     "permissions": {"mode": "ask", "tools": {}},
     "cli": {"codex_approvals_in_chat": False},
+    # Browser integrato: permessi dell'agente (default + eccezioni per sito), come "Browser use" di Unsloth.
+    "browser": {
+        "sites": {"default": "allow", "exceptions": {}},  # allow | ask | block, chiave = dominio
+        "actions": "ask",            # accessi, invio form, invia/compra/elimina: ask | allow
+        "downloads": "ask",          # allow | ask | block
+        "unlabelled_clicks": "ask",  # clic su aree senza controllo con nome: allow | ask | block
+        "history": "ask",            # lettura cronologia da parte del modello: ask | allow | never
+        "scripts": "ask",            # ask | never (mai consentiti senza conferma)
+        "open_files": True,          # apri gli allegati nel pannello accanto alla chat
+        "engine": "native",          # native: vista WebView2 della shell desktop; legacy: Playwright (ripiego)
+        "save_searches": False,      # salvare i termini delle ricerche nella cronologia di Lumen
+        "home_page": "https://duckduckgo.com/",  # pagina aperta dalle nuove schede ("" = scheda vuota)
+    },
     "search": {"provider": "ddgs", "max_results": 6, "region": "it-it", "brave_key_env": "BRAVE_SEARCH_API_KEY"},
     "chat": {
         "system_prompt": "",
         "compaction_threshold": 0.75,
         "max_tool_rounds": 12,
+        "auto_title": True,   # il titolo della chat lo scrive un modello
+        "title_model": "",    # per chat cloud/API: id di un GGUF locale, "api:<endpoint>:<modello>" o "" (il più piccolo installato)
     },
     "theme": "dark",
+    # Stile aziendale dei documenti Office creati dal modello (vuoto = stile predefinito di Lumen).
+    "office": {"company": "", "accent": "", "font": "", "footer": "", "logo": "", "theme": ""},
 }
 
 _lock = threading.Lock()
@@ -76,14 +106,41 @@ def save_settings(patch: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def replace_setting(key: str, value: Any) -> dict[str, Any]:
+    """Sostituisce per intero una sezione (save_settings unisce e non può togliere chiavi annidate)."""
+    with _lock:
+        try:
+            saved = json.loads(SETTINGS_PATH.read_text("utf-8"))
+            if not isinstance(saved, dict):
+                saved = {}
+        except (OSError, ValueError):
+            saved = {}
+        saved[key] = value
+        staged = SETTINGS_PATH.with_suffix(".tmp")
+        staged.write_text(json.dumps(saved, indent=2, ensure_ascii=False), "utf-8")
+        staged.replace(SETTINGS_PATH)
+        return _merge(DEFAULT_SETTINGS, saved)
+
+
+LLAMA_DIR = DATA_DIR / "engines" / "llamacpp"
+
+
+def own_llama_servers() -> list[Path]:
+    """Build di llama.cpp installate da Lumen (DATA_DIR/engines/llamacpp/b<build>/), la più recente per prima."""
+    exe = "llama-server.exe" if os.name == "nt" else "llama-server"
+    found = []
+    if LLAMA_DIR.is_dir():
+        for d in LLAMA_DIR.iterdir():
+            if d.is_dir() and d.name[:1] == "b" and d.name[1:].isdigit():
+                found += [(int(d.name[1:]), p) for p in d.rglob(exe)]
+    return [p for _, p in sorted(found, key=lambda t: t[0], reverse=True)]
+
+
 def find_llama_server() -> str | None:
+    """llama.cpp è gestito da Lumen: quello scelto nelle impostazioni, poi le build scaricate da Lumen.
+    Non si usano installazioni di altre app (ad esempio Unsloth Studio): l'app funziona da sola su ogni PC."""
     configured = load_settings()["engines"]["llamacpp"].get("binary")
-    candidates = [
-        configured,
-        str(HOME / ".unsloth" / "llama.cpp" / "build" / "bin" / "Release" / "llama-server.exe"),
-        str(HOME / ".unsloth" / "llama.cpp" / "build" / "bin" / "llama-server"),
-        shutil.which("llama-server"),
-    ]
+    candidates = [configured, *own_llama_servers(), shutil.which("llama-server")]
     for c in candidates:
         if c and Path(c).is_file():
             return str(Path(c))
